@@ -6,12 +6,18 @@
 #include <wrl/client.h>
 #include <cstdio>
 #include <cstdlib>
+#include <cwchar>
 #include <algorithm>
 using Microsoft::WRL::ComPtr;
 
-// Read-only endpoint/session diagnostics. Does not change system audio routing.
+// Read-only by default. Explicit --unmute requires a nonzero target PID and
+// changes only that application's session, never the endpoint or routing.
 int wmain(int argc,wchar_t** argv) {
     const DWORD wanted=argc>1?wcstoul(argv[1],nullptr,10):0;
+    const bool unmute=argc==3&&std::wcscmp(argv[2],L"--unmute")==0;
+    if(argc>3||(argc==3&&(!unmute||!wanted))) {
+        std::fprintf(stderr,"Usage: blvr_audio_probe.exe [PID [--unmute]]\n");return 2;
+    }
     if(FAILED(CoInitializeEx(nullptr,COINIT_MULTITHREADED))) return 2;
     int found=0;
     {
@@ -37,7 +43,12 @@ int wmain(int argc,wchar_t** argv) {
                     DWORD pid=0;control2->GetProcessId(&pid);if(wanted&&pid!=wanted)continue;
                     AudioSessionState state{};control->GetState(&state);
                     float level=-1,peak=0;BOOL muted=FALSE;
-                    if(SUCCEEDED(control.As(&volume))) {volume->GetMasterVolume(&level);volume->GetMute(&muted);}
+                    if(SUCCEEDED(control.As(&volume))) {
+                        if(unmute&&FAILED(volume->SetMute(FALSE,nullptr))) {
+                            std::fprintf(stderr,"Could not unmute target audio session\n");return 5;
+                        }
+                        volume->GetMasterVolume(&level);volume->GetMute(&muted);
+                    }
                     if(SUCCEEDED(control.As(&meter))) for(int sample=0;sample<25;++sample) {
                         float next=0;meter->GetPeakValue(&next);peak=(std::max)(peak,next);Sleep(20);
                     }

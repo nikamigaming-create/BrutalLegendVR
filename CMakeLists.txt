@@ -37,9 +37,11 @@ target_include_directories(minhook PUBLIC ${MINHOOK_DIR}/include ${MINHOOK_DIR}/
 set(BLVR_SOURCES
     src/bootstrap/d3d9_proxy.cpp
     src/bootstrap/video_capture.cpp
+    src/bootstrap/gpu_eye_transport.cpp
     src/bootstrap/audio_capture.cpp
     src/camera/camera_hook.cpp
     src/camera/player_view_rig.cpp
+    src/camera/first_person_geometry.cpp
     src/camera/terrain_projection.cpp
     src/camera/camera_relative_effects.cpp
     src/input/retail_input_bridge.cpp
@@ -60,6 +62,7 @@ target_include_directories(blvr_d3d9 PRIVATE
     src/diagnostics
     ${MINHOOK_DIR}/include
     ${OPENXR_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers/include
 )
 
 target_compile_definitions(blvr_d3d9 PRIVATE
@@ -73,6 +76,7 @@ target_link_libraries(blvr_d3d9 PRIVATE
     OpenXR::headers
     dxguid
     d3d11
+    d3dcompiler
     dxgi
 )
 
@@ -88,6 +92,16 @@ set_target_properties(blvr_d3d9 PROPERTIES
 
 option(BLVR_BUILD_NATIVE_INPUT_TEST "Test against a locally installed retail executable" OFF)
 if(BLVR_BUILD_NATIVE_INPUT_TEST)
+    add_executable(blvr_head_neck_ik_test tests/head_neck_ik.cpp)
+    target_compile_definitions(blvr_head_neck_ik_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    add_executable(blvr_gpu_transport_test tests/gpu_transport.cpp src/bootstrap/gpu_eye_transport.cpp src/diagnostics/log.cpp)
+    target_include_directories(blvr_gpu_transport_test PRIVATE third_party/vulkan-headers/include)
+    target_compile_definitions(blvr_gpu_transport_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+    target_link_libraries(blvr_gpu_transport_test PRIVATE d3d11 dxgi dxguid user32)
+    add_executable(blvr_presentation_ownership_test tests/presentation_ownership.cpp)
+    add_executable(blvr_eye_tonemap_test tests/eye_tonemap.cpp)
+    target_compile_definitions(blvr_eye_tonemap_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(blvr_eye_tonemap_test PRIVATE d3dcompiler user32)
     add_executable(blvr_telemetry_budget_test tests/telemetry_budget.cpp src/diagnostics/telemetry.cpp)
     target_compile_definitions(blvr_telemetry_budget_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
     add_executable(blvr_control_config_test tests/control_config.cpp src/input/control_config.cpp)

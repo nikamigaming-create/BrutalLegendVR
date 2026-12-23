@@ -90,6 +90,9 @@ private:
     void* m_OpenXrContext = nullptr;
     bool m_BlvrPoseInputBridgeMode = false;
     HANDLE m_BlvrPoseInputMapping = nullptr;
+    HANDLE m_BlvrPoseReadyEvent = nullptr;
+    bool m_BlvrHostPacing = false;
+    uint64_t m_BlvrPacedEpoch = 0, m_BlvrPacedFrame = 0;
     void* m_BlvrPoseInputState = nullptr;
     uint64_t m_BlvrPoseInputLastFrame = 0;
     int32_t m_BlvrPoseInputLastSequence = 0;

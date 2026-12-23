@@ -22,7 +22,7 @@ struct TouchControls {
     bool a=false,b=false,x=false,y=false,leftClick=false,rightClick=false,menu=false;
     bool rigMetadata=false,soloNotes=false,soloRadial=false,buildRadial=false,driving=false,hostRadial=false,hostAccept=false,hostConfirm=false;
     unsigned weapon=0,physical=0,soloStrumNote=0;
-    bool guitarFretting=false;
+    bool guitarFretting=false,hostSayings=false;
 };
 enum class TouchInput { A,B,X,Y,LeftTrigger,RightTrigger,LeftGrip,RightGrip,
     LeftClick,RightClick,Menu,LeftUp,LeftDown,LeftLeft,LeftRight,
@@ -40,6 +40,7 @@ struct ControlBindings {
     TouchInput soloFret=TouchInput::LeftGrip;
     TouchInput soloAcceptAlternate=TouchInput::RightTrigger,openingConfirmAlternate=TouchInput::RightTrigger;
     TouchInput buildResearchAlternate=TouchInput::LeftTrigger;
+    TouchInput sayingsLeft=TouchInput::LeftClick,sayingsRight=TouchInput::RightClick;
     TouchStick movementStick=TouchStick::Left,turnStick=TouchStick::Right;
     TouchStick radialStick=TouchStick::Right,openingMenuStick=TouchStick::Right;
 };

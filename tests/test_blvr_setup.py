@@ -22,7 +22,7 @@ class ControlsEditorTest(unittest.TestCase):
     def test_all_actions_and_vr_controls_can_be_staged_together(self):
         controls = setup.controls_config(ROOT / 'assets/ui/controls-defaults.ini')
         self.assertEqual(len(controls.items('actions')), 51)
-        self.assertEqual(len(controls.items('controls')), 20)
+        self.assertEqual(len(controls.items('controls')), 22)
         self.assertEqual(controls['controls']['build_research_alternate'], 'left_trigger')
         self.assertEqual(controls['controls']['earthshaker_left'], 'left_grip')
         self.assertEqual(controls['controls']['earthshaker_right'], 'right_grip')
@@ -87,7 +87,7 @@ class ControlsEditorTest(unittest.TestCase):
                 self.assertEqual(active.read_text(encoding='utf-8'), 'old')
                 candidate = setup.controls_config(Path(options['env']['BLVR_CONTROLS_FILE']))
                 self.assertEqual(candidate['actions']['axe'], 'left_trigger')
-                self.assertEqual(len(candidate.items('actions')) + len(candidate.items('controls')), 71)
+                self.assertEqual(len(candidate.items('actions')) + len(candidate.items('controls')), 73)
                 return SimpleNamespace(returncode=0, stderr='', stdout='PASS')
             with mock.patch.object(setup.subprocess, 'run', side_effect=validate):
                 setup.save_controls(root, controls)
@@ -158,7 +158,7 @@ class ControlsEditorTest(unittest.TestCase):
                 tree = next(widget for widget in widgets if isinstance(widget, ttk.Treeview))
                 chooser = next(widget for widget in widgets if isinstance(widget, ttk.Combobox))
                 rows = {tree.item(row, 'text'): row for group in tree.get_children() for row in tree.get_children(group)}
-                self.assertEqual(len(rows), 71)
+                self.assertEqual(len(rows), 73)
                 for action, binding in [('Axe', 'left_trigger'), ('Guitar', 'a')]:
                     tree.selection_set(rows[action]); tree.event_generate('<<TreeviewSelect>>'); window.update()
                     chooser.set(setup.INPUT_LABELS[binding]); chooser.event_generate('<<ComboboxSelected>>'); window.update()
@@ -170,7 +170,7 @@ class ControlsEditorTest(unittest.TestCase):
                 self.assertEqual(saved[0]['axe'], 'left_trigger')
                 self.assertEqual(saved[0]['guitar'], 'a')
                 window.setvar(search.cget('textvariable'), ''); window.update()
-                self.assertEqual(sum(len(tree.get_children(group)) for group in tree.get_children()), 71)
+                self.assertEqual(sum(len(tree.get_children(group)) for group in tree.get_children()), 73)
             finally:
                 window.destroy()
         with mock.patch.object(tk, 'Tk', side_effect=hidden_window), mock.patch.object(tk.Misc, 'mainloop', exercise):

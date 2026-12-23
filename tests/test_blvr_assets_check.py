@@ -9,7 +9,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 from blvr_assets_check import validate
 
 IDENTITY=(1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1)
-NAMES=['Head','Lf_Eye','Rt_Eye']+[f'{side}_{joint}' for side in ('Lf','Rt')
+NAMES=['Head','Neck1','SpineTop','Lf_Eye','Rt_Eye']+[f'{side}_{joint}' for side in ('Lf','Rt')
        for joint in ('Shoulder','Elbow','Forearm','Wrist','Pinky1','Index1',
                      'Index2','Index3','Middle1','Middle2','Middle3')]
 
@@ -25,9 +25,22 @@ class AssetsTest(unittest.TestCase):
         self.folder=self.root/'artifacts/eddie-rig';self.folder.mkdir(parents=True)
         self.cache=self.folder/'eddie.rigcache';self.cache.write_bytes(model())
         self.texture=self.folder/'skin.rgba';self.texture.write_bytes(struct.pack('<2I',1,1)+b'\xff'*4)
+        signature=14695981039346656037
+        for name in NAMES:
+            for byte in name.encode()+b'\0':signature=((signature^byte)*1099511628211)&0xffffffffffffffff
+        self.closed=self.folder/'first-person.capcache'
+        self.closed.write_bytes(struct.pack('<8sIQ',b'BLVCAP03',1,signature)+
+            struct.pack('<IIIQQIII',48,6,2,1,2,48,6,0)+bytes(48)+bytes(6))
     def tearDown(self):self.temp.cleanup()
     def test_complete_owned_cache(self):
         self.assertEqual(validate(self.root),dict(bones=len(NAMES),meshes=1,textures=1))
+    def test_closed_body_missing_stale_truncated_or_wrong_skeleton(self):
+        good=self.closed.read_bytes()
+        self.closed.unlink()
+        with self.assertRaises(ValueError):validate(self.root)
+        for data in (b'BLVCAP02'+good[8:],good[:20],good[:-1],good+b'extra',good[:12]+bytes(8)+good[20:]):
+            self.closed.write_bytes(data)
+            with self.assertRaises(ValueError):validate(self.root)
     def test_interrupted_cache_and_trailing_data(self):
         good=model()
         for data in (b'',good[:16],good[:-1],good+b'garbage'):

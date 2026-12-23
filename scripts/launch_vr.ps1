@@ -54,8 +54,10 @@ if (-not $CheckOnly) {
 if ((Invoke-BlvrProgram $hostExe '--check-controls' 10) -ne 0) { throw 'Invalid controls.ini. Open the app Controls tab and restore a working layout.' }
 if ((Invoke-BlvrProgram $hostExe '--check-runtime' 30) -ne 0) { throw 'OpenXR preflight failed. Match VR settings to your connection: Virtual Desktop uses VDXR (or SteamVR); Steam Link uses SteamVR; Quest Link / Air Link uses Meta. Connect and wake the headset before retrying. See the runtime path and error above.' }
 $rig=Join-Path $projectRoot 'artifacts\eddie-rig\eddie.rigcache'
+$closedBody=Join-Path $projectRoot 'artifacts\eddie-rig\first-person.capcache'
 if ($CheckOnly) {
     if (-not (Test-Path -LiteralPath $rig -PathType Leaf)) { throw "Owned model missing: $rig. Run Setup VR.cmd first." }
+    if (-not (Test-Path -LiteralPath $closedBody -PathType Leaf)) { throw 'Closed first-person body missing. Choose Prepare / repair game.' }
     $hook=Join-Path $projectRoot 'bin\d3d9.dll'
     if (-not (Test-Path -LiteralPath $hook)) { $hook=Join-Path $projectRoot 'build\Release\d3d9.dll' }
     if (-not (Test-Path -LiteralPath $hook)) { throw 'VR hook is missing.' }
@@ -64,7 +66,7 @@ if ($CheckOnly) {
     return
 }
 if (Get-Process -Name BrutalLegend -ErrorAction SilentlyContinue) { throw 'Exit the game normally before starting VR.' }
-$cacheInvalid=(-not (Test-Path -LiteralPath $rig))
+$cacheInvalid=(-not (Test-Path -LiteralPath $rig)) -or (-not (Test-Path -LiteralPath $closedBody))
 if (-not $cacheInvalid -and (Test-Path -LiteralPath $setupExe)) { $cacheInvalid=(Invoke-BlvrProgram $setupExe '--check-assets' 30) -ne 0 }
 if ($cacheInvalid -or -not $settings -or $settings.game_dir -ne $GameDir) {
     if (-not (Test-Path -LiteralPath $setupExe)) { throw 'Prepare your owned model with Setup VR.cmd first.' }
@@ -72,6 +74,7 @@ if ($cacheInvalid -or -not $settings -or $settings.game_dir -ne $GameDir) {
     if ((Invoke-BlvrProgram $setupExe ('--prepare --game-dir "'+$GameDir+'"') 180) -ne 0) { throw 'Model preparation failed. Open the app, choose Prepare / repair game, then Export support ZIP for details.' }
 }
 & (Join-Path $PSScriptRoot 'deploy.ps1') -GameDir $GameDir
+$env:BLVR_FIRST_PERSON_GEOMETRY=$closedBody
 $env:BLVR_XR_BRIDGE='1'; $env:BLVR_SIM='0'; $env:BLVR_AUTOMATION='0'; $env:BLVR_RECORD='0'
 $env:BLVR_WINDOWED='1'; $env:BLVR_NOFOCUS_PAUSE='1'; $env:BLVR_FIRST_PERSON='1'; $env:BLVR_KEEP_RUNNING='1'
 $logFile=Join-Path $projectRoot 'tools\blvr_xr_host.log'

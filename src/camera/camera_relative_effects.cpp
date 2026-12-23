@@ -23,9 +23,12 @@ EventUpdate originalEvent=nullptr;
 EventTransform originalTransform=nullptr;
 Build originalBuild=nullptr;
 Copy originalCopy=nullptr;
-void* diagnosticTargets[4]{};
+using AppendParticles=void(__stdcall*)(void*,void*,uint32_t,float,void*,uint32_t,void*,void*);
+AppendParticles originalAppendParticles=nullptr;
+void* diagnosticTargets[5]{};
 bool attachmentDiagnostic=false;
 bool trackedRibbonRoot=false;
+bool trackedRibbonBirth=false;
 uintptr_t executableBase=0,diagnosticPlayer=0;
 uint64_t nextPlayerScan=0;
 volatile LONG activationCalls=0,transformCalls=0,identityRejects=0,ownerRejects=0,evidenceExceptions=0,buildCalls=0,copyCalls=0,prepareCalls=0;
@@ -183,6 +186,39 @@ bool FindSystem(void* system,EffectAttachmentEvidence& sample) {
         return true;
     } __except(EXCEPTION_EXECUTE_HANDLER) {return false;}
 }
+// Verified native RVA 329440 receives eight stack arguments and returns
+// with ret 20h. It appends births after oldCount in the native 64-byte ribbon
+// storage. Observe this boundary before selecting any lifetime correction.
+void __stdcall HookAppendParticles(void* system,void* definition,uint32_t requested,
+    float dt,void* context,uint32_t oldCount,void* storage48,void* storage64) {
+    originalAppendParticles(system,definition,requested,dt,context,oldCount,storage48,storage64);
+    if(!attachmentDiagnostic||!storage64)return;
+    __try {
+        EffectAttachmentEvidence sample{};
+        if(!FindSystem(system,sample)||storage64!=Field<void*>(system,0x130))return;
+        const uint32_t count=Field<uint16_t>(system,0x12);
+        if(oldCount>=count||count>4096)return;
+        if(trackedRibbonBirth&&!storage48&&count-oldCount<=requested&&
+           EffectRibbonBirthEligible(sample,sample.parent,oldCount,count,GetTickCount64())) {
+            TrackedWeaponAttachment weapon{};
+            if(PlayerViewRig_ReadEffectBirthPose(sample.parent,diagnosticPlayer,GetTickCount64(),weapon)&&
+               EffectTransformRibbonBirths(static_cast<uint8_t*>(storage64),oldCount,count,
+                   sample.emitter,weapon.nativeWorld,weapon.trackedWorld)) {
+                static unsigned applied=0;
+                if(++applied<=8)Log("Tracked ribbon birth: system=%p generation=%u owner=%u range=%u..%u pose=%llu epoch=%llu",
+                    system,sample.identity.generation,weapon.handle,oldCount,count,
+                    static_cast<unsigned long long>(weapon.poseFrame),static_cast<unsigned long long>(weapon.epoch));
+            }
+        }
+        static EffectSystemIdentity printed[8]{};
+        if(!FirstIdentity(sample.identity,printed))return;
+        const auto* born=static_cast<const uint8_t*>(storage64)+oldCount*64;
+        float position[3]{},direction[3]{};std::memcpy(position,born,12);std::memcpy(direction,born+0x30,12);
+        Log("Effect ribbon birth: system=%p generation=%u parent=%u owner=%u rebound=%u flags=%08X old=%u new=%u requested=%u dt=%.6f storage48=%p storage64=%p emitter=(%.3f,%.3f,%.3f) relative=(%.3f,%.3f,%.3f) direction=(%.3f,%.3f,%.3f)",
+            system,sample.identity.generation,sample.parent,sample.owner,sample.rebound,sample.flags,oldCount,count,requested,dt,
+            storage48,storage64,sample.emitter[0],sample.emitter[1],sample.emitter[2],position[0],position[1],position[2],direction[0],direction[1],direction[2]);
+    } __except(EXCEPTION_EXECUTE_HANDLER) {}
+}
 void SavePacket(void* packet,const EffectAttachmentEvidence& sample,bool copied) {
     __try {
         if(!packet||!EffectEvidenceMatchesPacket(sample,reinterpret_cast<const float*>(static_cast<uint8_t*>(packet)+0xc8)))return;
@@ -242,25 +278,30 @@ void InitializeAttachmentDiagnostic(uintptr_t base) {
     const bool diagnosticRequested=std::strcmp(enabled,"1")==0;
     char rootEnabled[8]{};GetEnvironmentVariableA("BLVR_TRACKED_EFFECT_ROOT",rootEnabled,sizeof(rootEnabled));
     const bool rootRequested=std::strcmp(rootEnabled,"1")==0;
-    if(!diagnosticRequested&&!rootRequested)return;
+    char birthEnabled[8]{};GetEnvironmentVariableA("BLVR_TRACKED_EFFECT_BIRTH",birthEnabled,sizeof(birthEnabled));
+    const bool birthRequested=std::strcmp(birthEnabled,"1")==0;
+    if(!diagnosticRequested&&!rootRequested&&!birthRequested)return;
     executableBase=base;
     diagnosticTargets[0]=reinterpret_cast<void*>(base+0x134b50);
     diagnosticTargets[1]=reinterpret_cast<void*>(base+0x337ce0);
     diagnosticTargets[2]=reinterpret_cast<void*>(base+0x3379e0);
     diagnosticTargets[3]=reinterpret_cast<void*>(base+0x134c90);
+    diagnosticTargets[4]=reinterpret_cast<void*>(base+0x329440);
     const uint8_t expectedEvent[]={0x8b,0x81,0x80,0,0,0,0x56,0x85,0xc0};
     const uint8_t expectedBuild[]={0x55,0x8b,0xec,0x83,0xec,0x10,0x53,0x8b,0xd9};
     const uint8_t expectedCopy[]={0x55,0x8b,0xec,0x83,0xec,0x08,0x53,0x8b,0x5d,0x08};
     const uint8_t expectedTransform[]={0x55,0x8b,0xec,0x8b,0x81,0x80,0,0,0,0x85,0xc0};
+    const uint8_t expectedAppend[]={0x55,0x8b,0xec,0x83,0xe4,0xf0,0x81,0xec,0x04,0x02,0,0};
     if(std::memcmp(diagnosticTargets[0],expectedEvent,sizeof(expectedEvent))||
        std::memcmp(diagnosticTargets[1],expectedBuild,sizeof(expectedBuild))||
        std::memcmp(diagnosticTargets[2],expectedCopy,sizeof(expectedCopy))||
-       std::memcmp(diagnosticTargets[3],expectedTransform,sizeof(expectedTransform))) {
+       std::memcmp(diagnosticTargets[3],expectedTransform,sizeof(expectedTransform))||
+       std::memcmp(diagnosticTargets[4],expectedAppend,sizeof(expectedAppend))) {
         Log("Effect attachment diagnostic: unsupported retail sites; disabled");return;
     }
-    void* hooks[]={reinterpret_cast<void*>(&HookEvent),reinterpret_cast<void*>(&HookBuild),reinterpret_cast<void*>(&HookCopy),reinterpret_cast<void*>(&HookTransform)};
-    void** originals[]={reinterpret_cast<void**>(&originalEvent),reinterpret_cast<void**>(&originalBuild),reinterpret_cast<void**>(&originalCopy),reinterpret_cast<void**>(&originalTransform)};
-    for(unsigned i=0;i<4;++i) {
+    void* hooks[]={reinterpret_cast<void*>(&HookEvent),reinterpret_cast<void*>(&HookBuild),reinterpret_cast<void*>(&HookCopy),reinterpret_cast<void*>(&HookTransform),reinterpret_cast<void*>(&HookAppendParticles)};
+    void** originals[]={reinterpret_cast<void**>(&originalEvent),reinterpret_cast<void**>(&originalBuild),reinterpret_cast<void**>(&originalCopy),reinterpret_cast<void**>(&originalTransform),reinterpret_cast<void**>(&originalAppendParticles)};
+    for(unsigned i=0;i<5;++i) {
         const auto created=MH_CreateHook(diagnosticTargets[i],hooks[i],originals[i]);
         const auto active=created==MH_OK?MH_EnableHook(diagnosticTargets[i]):created;
         if(created!=MH_OK||active!=MH_OK) {
@@ -269,8 +310,9 @@ void InitializeAttachmentDiagnostic(uintptr_t base) {
         }
     }
     attachmentDiagnostic=true;
-    trackedRibbonRoot=rootRequested;
-    Log("Effect attachment diagnostic: enabled, capped event/packet/render lineage; tracked appended ribbon root=%d",trackedRibbonRoot);
+    trackedRibbonRoot=rootRequested||birthRequested;
+    trackedRibbonBirth=birthRequested;
+    Log("Effect attachment diagnostic: enabled, capped event/packet/render lineage; tracked appended ribbon root=%d birth=%d",trackedRibbonRoot,trackedRibbonBirth);
 }
 bool ApplyTrackedRibbonRoot(void* snapshot,void* scene,EffectRibbonRootBackup& backup) {
     if(!trackedRibbonRoot)return false;
@@ -342,6 +384,7 @@ bool CameraRelativeEffects_Init() {
 void CameraRelativeEffects_Shutdown() {
     attachmentDiagnostic=false;
     trackedRibbonRoot=false;
+    trackedRibbonBirth=false;
     for(void* site:diagnosticTargets)if(site)MH_DisableHook(site);
     if(target)MH_DisableHook(target);
 }

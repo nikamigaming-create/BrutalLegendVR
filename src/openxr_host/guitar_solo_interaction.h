@@ -18,7 +18,9 @@ public:
     GuitarSoloInteraction():bindings_(BLVR::DefaultBindings),liveBindings_(true) {}
     explicit GuitarSoloInteraction(const BLVR::ControlBindings& bindings):bindings_(bindings) {}
     void reset() { const bool live=liveBindings_; *this=GuitarSoloInteraction(bindings_); liveBindings_=live; }
+    bool acceptedThisFrame() const {return accepted_;}
     void prepare(blvr_xr_bridge::PoseBridge& frame,uint32_t flags,uint64_t now) {
+        accepted_=false;
         if(liveBindings_) {
             const auto next=BLVR::ActiveBindings();
             if(BLVR::ControlsSignature(next)!=BLVR::ControlsSignature(bindings_)){reset();bindings_=next;}
@@ -29,26 +31,28 @@ public:
         const auto& bindings=bindings_;const auto touch=BLVR::TouchFromPose(frame);
         const bool command=BLVR::CommandHeld(touch,bindings);
         const bool pressed=BLVR::ScopedActionDown(touch,BLVR::RockStance,command,bindings);
+        const bool confirm=BLVR::ScopedActionDown(touch,BLVR::RadialAccept,command,bindings)||
+            BLVR::TouchValue(touch,bindings.soloAcceptAlternate)>(confirmHeld_?.25f:.65f);
+        const bool confirmEdge=confirm&&!confirmHeld_;
+        confirmHeld_=confirm;
         const bool chord=BLVR::RecenterHeld(touch,bindings)||command||
             BLVR::ScopedActionDown(touch,BLVR::UiStart,command,bindings)||
             BLVR::ScopedActionDown(touch,BLVR::Journal,command,bindings);
         if(pressed&&!wasPressed_&&!chord) {
-            open_=!open_;openedAt_=now;acceptUntil_=0;armed_=true;
+            open_=!open_;openedAt_=now;acceptUntil_=0;armed_=false;hoverAt_=0;
             selectionX_=selectionY_=0;
         }
         wasPressed_=pressed;
         if(flags&blvr_ui_bridge::SoloNotes) { playing_=true;open_=true; }
         else if(playing_ && !(flags&blvr_ui_bridge::SoloRadial)) { playing_=false;open_=false; }
-        if(BLVR::ScopedActionDown(touch,BLVR::Cancel,command,bindings)||chord) { open_=false;playing_=false; }
+        if(BLVR::ScopedActionDown(touch,BLVR::Cancel,command,bindings)||chord) {
+            open_=false;playing_=false;acceptUntil_=hoverAt_=0;armed_=false;
+        }
         if(open_&&!playing_&&now-openedAt_>1500&&!(flags&blvr_ui_bridge::SoloRadial)) open_=false;
         if(acceptUntil_&&now>=acceptUntil_) acceptUntil_=0;
         // Publish semantic UI state, preserving physical inputs for remapping.
         if(open_) {
             right.activeFlags|=BLVR::HostRadialMetadata;
-            if(!playing_&&(BLVR::ScopedActionDown(touch,BLVR::RadialAccept,command,bindings)||
-                BLVR::TouchValue(touch,bindings.soloAcceptAlternate)>.65f)) {
-                if(!acceptUntil_) acceptUntil_=now+220;
-            }
             if(!playing_) {
                 float x=0,y=0;BLVR::StickValues(touch,bindings.radialStick,x,y);
                 if(std::hypot(x,y)>.35f) {
@@ -59,6 +63,11 @@ public:
                 // stick centers, including the frame of that release edge.
                 frame.controllers[0].reserved[1]=BLVR::PackRadialAxes(selectionX_,selectionY_);
                 right.activeFlags|=BLVR::HostRadialAxesMetadata;
+                // A deliberate fresh confirmation needs a selected direction.
+                // Holding a trigger before opening cannot choose a default solo.
+                if(confirmEdge&&now>openedAt_&&std::hypot(selectionX_,selectionY_)>.35f&&!acceptUntil_) {
+                    acceptUntil_=now+220;accepted_=true;
+                }
             }
         }
         if(acceptUntil_) right.activeFlags|=BLVR::HostAcceptMetadata;
@@ -94,7 +103,7 @@ public:
             // cannot borrow a hit from only one of its different images.
             const float dx=local[0].x-local[1].x,dy=local[0].y-local[1].y,dz=local[0].z-local[1].z;
             if(dx*dx+dy*dy+dz*dz>.02f*.02f) {hoverAt_=0;return false;}
-            if(local[0].z>.08f&&local[1].z>.08f) armed_=true;
+            if(local[0].z>=.075f&&local[1].z>=.075f) armed_=true;
             // Source-native 1280x720 wheel center/radii, normalized so capture
             // scaling and panel cropping cannot change which wedge is chosen.
             bool hover=true,contact=true;
@@ -103,13 +112,16 @@ public:
                 contact&=local[eye].z<=.025f&&local[eye].z>=-.035f;
             }
             if(!hover) {hoverAt_=0;return false;}
-            if(!hoverAt_) hoverAt_=now;
+            const float nextX=x[0]/radius[0],nextY=y[0]/radius[0];
+            if(!hoverAt_||nextX*hoverX_+nextY*hoverY_<.9659258f) {
+                hoverAt_=now;hoverX_=nextX;hoverY_=nextY;
+            }
             auto& right=frame.controllers[1];
             selectionX_=x[0]/radius[0];selectionY_=y[0]/radius[0];
             frame.controllers[0].reserved[1]=BLVR::PackRadialAxes(selectionX_,selectionY_);
             right.activeFlags|=BLVR::HostRadialAxesMetadata;
             if(armed_&&now-hoverAt_>=90&&contact) {
-                armed_=false;acceptUntil_=now+220;
+                armed_=false;acceptUntil_=now+220;accepted_=true;
                 right.activeFlags|=BLVR::HostAcceptMetadata;
                 return true;
             }
@@ -121,18 +133,37 @@ private:
     BLVR::ControlBindings bindings_;
     bool liveBindings_=false;
     bool open_=false,wasPressed_=false,armed_=true,playing_=false;
+    bool confirmHeld_=false,accepted_=false;
     uint64_t openedAt_=0,hoverAt_=0,acceptUntil_=0;
     float selectionX_=0,selectionY_=0;
+    float hoverX_=0,hoverY_=0;
 };
 inline bool AttachedUiInteractionSelfTest(std::string& failure) {
     using namespace blvr_xr_bridge;
+    LeftArmHudVisibility visibility;
+    XrPosef head{{0,0,0,1},{0,0,0}};
+    UiMounts glance{};glance.validMask=1u<<LeftForearm;
+    glance.poses[LeftForearm]={{0,0,0,1},{-.1f,-.45f,-.4f}};
+    if(visibility.update(head,glance,1000)) {failure="lowered arm exposed status HUD";return false;}
+    glance.poses[LeftForearm].position.y=-.2f;
+    if(visibility.update(head,glance,1100)||visibility.update(head,glance,1249)||
+        !visibility.update(head,glance,1250)) {failure="arm glance dwell failed";return false;}
+    glance.poses[LeftForearm].position.y=-.32f;
+    if(!visibility.update(head,glance,1300)) {failure="arm glance hysteresis failed";return false;}
+    glance.poses[LeftForearm].orientation={0,1,0,0};
+    if(visibility.update(head,glance,1350)) {failure="back-facing status remained visible";return false;}
+    visibility.reset();
+    glance.poses[LeftForearm]={{0,0,0,1},{-.1f,-.2f,-.4f}};
+    if(visibility.update(head,glance,1400)||!visibility.update(head,glance,1550)) {
+        failure="reset arm glance did not require a fresh dwell";return false;
+    }
     // Unrelated, simultaneous native stats must not be lost when separating
     // the two arms. Dense central cards instead remain one readable surface.
     std::vector<uint8_t> pixels(1280*720*4);
     pixels[(100*1280+70)*4+3]=255;pixels[(100*1280+1200)*4+3]=255;
     auto panels=layoutAttachedUi(pixels.data(),1280,720,0);
-    if(panels.size()!=2||panels[0].mount!=LeftForearm||panels[1].mount!=RightForearm) {
-        failure="native stat regions did not reach both forearms";return false;
+    if(panels.size()!=2||panels[0].mount!=LeftForearm||panels[1].mount!=LeftForearm) {
+        failure="native stat regions did not remain on the left forearm";return false;
     }
     for(unsigned y=220;y<500;++y) for(unsigned x=350;x<950;++x) pixels[(y*1280+x)*4+3]=255;
     panels=layoutAttachedUi(pixels.data(),1280,720,0);
@@ -185,6 +216,40 @@ inline bool AttachedUiInteractionSelfTest(std::string& failure) {
        std::fabs(localOffset.z+.30f)>.00001f||
        movedPanel.orientation.y!=movedPalm.orientation.y||movedPanel.orientation.w!=movedPalm.orientation.w) {
         failure="native popup offset did not follow the rendered palm";return false;
+    }
+    // A remote objective paragraph must neither vanish nor shrink the menu.
+    std::vector<uint8_t> separated(720*720*4);
+    for(unsigned y=16;y<96;++y)for(unsigned x=138;x<605;++x)separated[(y*720+x)*4+3]=255;
+    for(unsigned y=124;y<270;++y)for(unsigned x=60;x<260;++x)separated[(y*720+x)*4+3]=255;
+    for(unsigned y=574;y<635;++y)for(unsigned x=60;x<350;++x)separated[(y*720+x)*4+3]=255;
+    const auto separatedPanels=layoutAttachedUi(separated.data(),720,720,0);
+    for(unsigned y=16;y<96;++y)for(unsigned x=138;x<605;++x)
+        for(unsigned c=0;c<3;++c)separated[(y*720+x)*4+c]=255;
+    if(!hasNativePauseControls(separated.data(),720,720)) {
+        failure="native pause controls were mistaken for the idle display";return false;
+    }
+    auto idlePause=separated;
+    std::fill(idlePause.begin(),idlePause.end(),uint8_t{0});
+    for(unsigned y=580;y<660;++y)for(unsigned x=520;x<665;++x)idlePause[(y*720+x)*4+3]=255;
+    if(hasNativePauseControls(idlePause.data(),720,720)) {
+        failure="idle logo was mistaken for native pause controls";return false;
+    }
+    for(unsigned y=0;y<100;++y)for(unsigned x=60;x<260;++x)
+        for(unsigned c=0;c<4;++c)idlePause[(y*720+x)*4+c]=255;
+    if(hasNativePauseControls(idlePause.data(),720,720)) {
+        failure="pause-title fragment was mistaken for a complete navigation row";return false;
+    }
+    std::fill(idlePause.begin(),idlePause.end(),uint8_t{0});
+    for(unsigned y=0;y<36;++y)for(unsigned x=138;x<605;++x)
+        for(unsigned c=0;c<4;++c)idlePause[(y*720+x)*4+c]=255;
+    if(hasNativePauseControls(idlePause.data(),720,720)) {
+        failure="sliding pause-row fragment replaced the complete menu";return false;
+    }
+    if(separatedPanels.size()!=2||separatedPanels[0].width<.69f||
+       separatedPanels[0].uv.w>=574.f/720||separatedPanels[1].uv.y>574.f/720||
+       separatedPanels[1].uv.w<635.f/720||separatedPanels[0].mount!=AbovePalm||
+       separatedPanels[1].mount!=AbovePalm||separatedPanels[1].localOffset.y>=0) {
+        failure="distant objectives shrank or detached the native pause controls";return false;
     }
     panels=layoutAttachedUi(pixels.data(),1280,720,blvr_ui_bridge::SoloRadial);
     if(panels.size()!=1||panels[0].mount!=GuitarHeadstock) {failure="solo was not attached to guitar";return false;}
@@ -259,6 +324,7 @@ inline bool AttachedUiInteractionSelfTest(std::string& failure) {
     GuitarSoloInteraction depthPair(BLVR::DefaultBindings);
     frame={};frame.controllers[1].buttons=ControllerThumbstickPressed;depthPair.prepare(frame,0,6000);
     frame.controllers[1].buttons=0;depthPair.prepare(frame,blvr_ui_bridge::SoloRadial,6010);
+    tipAt(.12f);pair={mounts,mounts};depthPair.touch(frame,pair,panels,blvr_ui_bridge::SoloRadial,6050);
     tipAt(.035f);pair={mounts,mounts};
     if(depthPair.touch(frame,pair,panels,blvr_ui_bridge::SoloRadial,6100)) {
         failure="Near-surface hover selected without contact";return false;
@@ -270,6 +336,33 @@ inline bool AttachedUiInteractionSelfTest(std::string& failure) {
     pair[1]=mounts;
     if(!depthPair.touch(frame,pair,panels,blvr_ui_bridge::SoloRadial,6220)) {
         failure="Both-eye native contact failed after coherent depth recovery";return false;
+    }
+    GuitarSoloInteraction confirmation(BLVR::DefaultBindings);
+    frame={};frame.controllers[1].trigger=1;
+    confirmation.prepare(frame,0,8000);
+    frame.controllers[1].buttons=ControllerThumbstickPressed;
+    confirmation.prepare(frame,0,8010);
+    frame.controllers[1].buttons=0;frame.controllers[1].thumbstickX=1;
+    confirmation.prepare(frame,blvr_ui_bridge::SoloRadial,8020);
+    if(confirmation.acceptedThisFrame()||BLVR::MapTouch(BLVR::TouchFromPose(frame)).buttons[BLVR::RadialAccept]) {
+        failure="held attack selected a solo on opening";return false;
+    }
+    frame.controllers[1].trigger=0;confirmation.prepare(frame,blvr_ui_bridge::SoloRadial,8030);
+    frame.controllers[1].trigger=1;confirmation.prepare(frame,blvr_ui_bridge::SoloRadial,8040);
+    if(!confirmation.acceptedThisFrame()||!BLVR::MapTouch(BLVR::TouchFromPose(frame)).buttons[BLVR::RadialAccept]) {
+        failure="fresh solo confirmation did not emit the native pulse";return false;
+    }
+    confirmation.prepare(frame,blvr_ui_bridge::SoloRadial,8270);
+    if(confirmation.acceptedThisFrame()||(frame.controllers[1].activeFlags&BLVR::HostAcceptMetadata)||
+       BLVR::MapTouch(BLVR::TouchFromPose(frame)).buttons[BLVR::RadialAccept]) {
+        failure="held confirmation prevented the required release edge";return false;
+    }
+    frame.controllers[1].trigger=0;confirmation.prepare(frame,blvr_ui_bridge::SoloRadial,8280);
+    frame.controllers[1].trigger=1;confirmation.prepare(frame,blvr_ui_bridge::SoloRadial,8290);
+    frame.controllers[1].buttons=ControllerSecondaryClick;
+    confirmation.prepare(frame,blvr_ui_bridge::SoloRadial,8300);
+    if(frame.controllers[1].activeFlags&(BLVR::HostAcceptMetadata|BLVR::HostRadialMetadata)) {
+        failure="cancel retained an in-flight solo confirmation";return false;
     }
     // A command-bound pause/cancel input must not swallow the same button's
     // ordinary equipment/menu use before its required modifier is held.

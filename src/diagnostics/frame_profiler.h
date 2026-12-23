@@ -9,13 +9,18 @@
 // Buffered wall-clock measurements. Nested columns are inclusive and must not
 // be added together. No GPU waits, per-draw instrumentation or forced flushes.
 namespace blvr_perf {
+
+// Activity is reported by the exact rendered rig, not inferred from speed.
+enum Activity : unsigned { UnknownActivity=0, OnFoot=1, Driving=2 };
 enum Stage { Stereo, Rig, LeftRender, RightRender, LeftCapture, RightCapture,
     Readback, Convert, PairPublish, NativeUi, Mirror, Pacing, PresentDriver,
-    PresentHook, XrWait, XrInput, Bridge, Upload, HostRender, XrEnd, TerrainBuild, TerrainPrune, Count };
+    PresentHook, XrWait, XrInput, Bridge, Upload, HostRender, XrEnd, TerrainBuild, TerrainPrune, EyeTonemap, EyeCopy,
+    ReadbackUnlock, GpuTransfer, UiReadback, UiLock, UiCopy, UiScan, UiUnlock, GpuFlush, GpuQueueLock, GpuSubmit, Count };
 inline const char* Names[] = {"stereo_ms","rig_ms","left_render_ms","right_render_ms",
     "left_capture_ms","right_capture_ms","readback_ms","convert_ms","pair_publish_ms",
     "native_ui_ms","mirror_ms","pacing_ms","present_driver_ms","present_hook_ms",
-    "xr_wait_ms","xr_input_ms","bridge_ms","upload_ms","host_render_ms","xr_end_ms","terrain_build_ms","terrain_prune_ms"};
+    "xr_wait_ms","xr_input_ms","bridge_ms","upload_ms","host_render_ms","xr_end_ms","terrain_build_ms","terrain_prune_ms","eye_tonemap_ms","eye_copy_ms",
+    "readback_unlock_ms","gpu_transfer_ms","ui_readback_ms","ui_lock_ms","ui_copy_ms","ui_scan_ms","ui_unlock_ms","gpu_flush_ms","gpu_queue_lock_ms","gpu_submit_ms"};
 inline int64_t now() { LARGE_INTEGER value{}; QueryPerformanceCounter(&value); return value.QuadPart; }
 struct Recorder {
     bool enabled=false;
@@ -33,7 +38,8 @@ struct Recorder {
         ticksPerMs=double(frequency.QuadPart)/1000.0;
     }
     ~Recorder() { if(file) std::fclose(file); }
-    void finish(const char* role,uint64_t frame,uint64_t transaction,unsigned mode,unsigned draws=0) {
+    void finish(const char* role,uint64_t frame,uint64_t transaction,unsigned mode,unsigned draws=0,unsigned activity=UnknownActivity,
+                uint64_t sourceFrame=0,uint64_t transportTransaction=0,uint64_t producerEpoch=0) {
         if(!enabled) return;
         const int64_t end=now();
         const DWORD threadId=GetCurrentThreadId();
@@ -49,7 +55,7 @@ struct Recorder {
             file=_fsopen(path,"w",_SH_DENYNO);
             if(file) {
                 std::setvbuf(file,nullptr,_IOFBF,65536);
-                std::fprintf(file,"qpc_s,frame,transaction,mode,draws,frame_ms,thread_cpu_ms");
+                std::fprintf(file,"qpc_s,frame,transaction,mode,draws,activity,thread_id,frame_ms,thread_cpu_ms,source_frame,transport_transaction,producer_epoch");
                 for(const char* name:Names) std::fprintf(file,",%s",name);
                 std::fputc('\n',file);
             }
@@ -59,10 +65,11 @@ struct Recorder {
             std::fflush(file);enabled=false;return;
         }
         if(file&&previous) {
-            std::fprintf(file,"%.6f,%llu,%llu,%u,%u,%.4f,%.4f",double(end)/ticksPerMs/1000.0,
-                static_cast<unsigned long long>(frame),static_cast<unsigned long long>(transaction),mode,draws,
+            std::fprintf(file,"%.6f,%llu,%llu,%u,%u,%u,%lu,%.4f,%.4f",double(end)/ticksPerMs/1000.0,
+                static_cast<unsigned long long>(frame),static_cast<unsigned long long>(transaction),mode,draws,activity,threadId,
                 double(end-previous)/ticksPerMs,
                 previousThreadId==threadId&&thread>=previousThread?double(thread-previousThread)/10000.0:0.0);
+            std::fprintf(file,",%llu,%llu,%llu",sourceFrame,transportTransaction,producerEpoch);
             for(auto& value:values) std::fprintf(file,",%.4f",double(value.exchange(0,std::memory_order_relaxed))/ticksPerMs);
             std::fputc('\n',file);
             if(++rows%60==0) std::fflush(file);

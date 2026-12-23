@@ -314,7 +314,7 @@ TransactionQuality assessTransactionQuality(
         || (worldStereo && immersiveMonoFlag)
         || (worldStereo && !distinctEyes &&
             !(verifiedDrawSceneStereo && result.sameTick &&
-              (value.flags & blvr_xr_bridge::CpuBgraMailbox) &&
+              (value.flags & (blvr_xr_bridge::CpuBgraMailbox|blvr_xr_bridge::GpuD3D11NtHandles)) &&
               (value.flags & blvr_xr_bridge::Stereo)))
         || (sameTickFlag && temporalStereoFlag)
         || ((verifiedParentDualStereo
@@ -531,8 +531,8 @@ struct GameBridge::Implementation
             view.Reset();
         for (ComPtr<ID3D11Texture2D>& texture : cpuTextures)
             texture.Reset();
-        for (std::vector<uint8_t>& pixels : cpuPixels)
-            pixels.clear();
+        for (auto& view : cpuPendingViews) view.Reset();
+        for (auto& texture : cpuPendingTextures) texture.Reset();
         if (cpuMapping)
         {
             UnmapViewOfFile(cpuMapping);
@@ -600,7 +600,8 @@ struct GameBridge::Implementation
         description.ArraySize = 1u;
         description.Format = storage;
         description.SampleDesc.Count = 1u;
-        description.Usage = D3D11_USAGE_DEFAULT;
+        description.Usage = D3D11_USAGE_DYNAMIC;
+        description.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
         description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         D3D11_SHADER_RESOURCE_VIEW_DESC viewDescription {};
         viewDescription.Format = view;
@@ -611,21 +612,12 @@ struct GameBridge::Implementation
              eye < blvr_xr_bridge::EyeCount;
              ++eye)
         {
-            if (FAILED(device->CreateTexture2D(
-                    &description,
-                    nullptr,
-                    &cpuTextures[eye]))
-                || !cpuTextures[eye])
-            {
-                return false;
-            }
-            if (FAILED(device->CreateShaderResourceView(
-                    cpuTextures[eye].Get(),
-                    &viewDescription,
-                    &cpuViews[eye]))
-                || !cpuViews[eye])
-            {
-                return false;
+            for (unsigned bank=0;bank<2;++bank) {
+                auto& texture=bank?cpuPendingTextures[eye]:cpuTextures[eye];
+                auto& shaderView=bank?cpuPendingViews[eye]:cpuViews[eye];
+                if (FAILED(device->CreateTexture2D(&description,nullptr,&texture)) || !texture ||
+                    FAILED(device->CreateShaderResourceView(texture.Get(),&viewDescription,&shaderView)) || !shaderView)
+                    return false;
             }
         }
         return cpuTextures[0].Get() != cpuTextures[1].Get()
@@ -991,7 +983,6 @@ struct GameBridge::Implementation
             blvr_xr_bridge::Running
             | blvr_xr_bridge::GpuD3D11NtHandles
             | blvr_xr_bridge::Stereo
-            | blvr_xr_bridge::EyesDistinct
             | blvr_xr_bridge::PoseStamped;
         if (value.adapterLuid != adapterLuid
             || value.width == 0u
@@ -1336,21 +1327,28 @@ struct GameBridge::Implementation
         }
         const bool distinctStereo = value.presentationMode
             == blvr_xr_bridge::PresentationMode::WorldStereo;
-        const uint32_t sourceEyeCount = distinctStereo
-            ? blvr_xr_bridge::EyeCount
-            : 1u;
+        const uint32_t sourceEyeCount=distinctStereo?blvr_xr_bridge::EyeCount:1u;
         const auto* slotPixels = reinterpret_cast<const uint8_t*>(cpuMapping)
             + sizeof(blvr_xr_bridge::CpuFrameMailbox)
-            + static_cast<size_t>(slot)
-                * static_cast<size_t>(blvr_xr_bridge::CpuFrameSlotBytes);
-        for (uint32_t eye = 0u; eye < sourceEyeCount; ++eye)
-        {
-            cpuPixels[eye].resize(frameBytes);
-            const auto* source = slotPixels
-                + static_cast<size_t>(eye)
-                    * static_cast<size_t>(blvr_xr_bridge::CpuFrameEyeBytes);
-            std::memcpy(cpuPixels[eye].data(), source, frameBytes);
+            + static_cast<size_t>(slot)*static_cast<size_t>(blvr_xr_bridge::CpuFrameSlotBytes);
+        // Copy directly into a discard-mapped candidate pair. Keep the current
+        // pair untouched until both eyes pass the mailbox seqlock check.
+        // A torn publication can never replace the last coherent image.
+        blvr_perf::Scope uploadCost(blvr_perf::Upload);
+        for (uint32_t eye=0;eye<blvr_xr_bridge::EyeCount;++eye) {
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            auto* texture=cpuPendingTextures[eye].Get();
+            if(FAILED(context->Map(texture,0,D3D11_MAP_WRITE_DISCARD,0,&mapped)))return false;
+            if(!mapped.pData||mapped.RowPitch<rowBytes) {context->Unmap(texture,0);return false;}
+            const auto* source=slotPixels+static_cast<size_t>(distinctStereo?eye:0u)*
+                static_cast<size_t>(blvr_xr_bridge::CpuFrameEyeBytes);
+            if(mapped.RowPitch==rowBytes)std::memcpy(mapped.pData,source,frameBytes);
+            else for(uint32_t y=0;y<value.height;++y)
+                std::memcpy(static_cast<uint8_t*>(mapped.pData)+size_t(y)*mapped.RowPitch,
+                    source+size_t(y)*rowBytes,rowBytes);
+            context->Unmap(texture,0);
         }
+        uploadCost.stop();
         const uint64_t started = GetTickCount64();
         MemoryBarrier();
         const LONG after = *sequence;
@@ -1363,20 +1361,8 @@ struct GameBridge::Implementation
             return false;
         }
 
-        blvr_perf::Scope uploadCost(blvr_perf::Upload);
-        for (uint32_t eye = 0u;
-             eye < blvr_xr_bridge::EyeCount;
-             ++eye)
-        {
-            context->UpdateSubresource(
-                cpuTextures[eye].Get(),
-                0u,
-                nullptr,
-                cpuPixels[distinctStereo?eye:0u].data(),
-                static_cast<UINT>(rowBytes),
-                0u);
-        }
-        uploadCost.stop();
+        cpuTextures.swap(cpuPendingTextures);
+        cpuViews.swap(cpuPendingViews);
         current = makeCpuFrame(value, quality);
         lastEnqueuedTransaction = value.transactionId;
         lastCpuMailboxTransaction = value.transactionId;
@@ -1718,8 +1704,8 @@ struct GameBridge::Implementation
         cpuTextures;
     std::array<ComPtr<ID3D11ShaderResourceView>, blvr_xr_bridge::EyeCount>
         cpuViews;
-    std::array<std::vector<uint8_t>, blvr_xr_bridge::EyeCount>
-        cpuPixels;
+    std::array<ComPtr<ID3D11Texture2D>, blvr_xr_bridge::EyeCount> cpuPendingTextures;
+    std::array<ComPtr<ID3D11ShaderResourceView>, blvr_xr_bridge::EyeCount> cpuPendingViews;
     SharedTextureSet sharedTextures;
     ComPtr<ID3D11Fence> readyFence;
     ComPtr<ID3D11Fence> releaseFence;
@@ -1824,6 +1810,16 @@ bool GameBridgeProtocolSelfTest(std::string& failure)
         failure = "strict DrawScene-proof world pair was rejected";
         return false;
     }
+    value.flags &= ~blvr_xr_bridge::EyesDistinct;
+    auto gpuDrawQuality=assessTransactionQuality(value,false);
+    if(!gpuDrawQuality.accepted||gpuDrawQuality.pixelDistinct) {
+        failure="GPU DrawScene proof incorrectly requires or invents a pixel comparison";return false;
+    }
+    ++value.sourceFrameId[1];
+    if(assessTransactionQuality(value,false).accepted) {
+        failure="mismatched GPU source eyes accepted without pixel comparison";return false;
+    }
+    --value.sourceFrameId[1];value.flags|=blvr_xr_bridge::EyesDistinct;
     value.flags &= ~blvr_xr_bridge::VerifiedDrawSceneStereo;
 
     value.flags |=

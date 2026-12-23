@@ -71,6 +71,8 @@ struct PoseBridgePublisher::Implementation
             return false;
         }
         ownsMutex = true;
+        poseReady=CreateEventW(nullptr,FALSE,FALSE,blvr_xr_bridge::PoseReadyEventName);
+        if(poseReady)ResetEvent(poseReady);
 
         rigMapping=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,
             sizeof(blvr_xr_bridge::RigHistoryBuffer),blvr_xr_bridge::RigMappingName);
@@ -149,6 +151,9 @@ struct PoseBridgePublisher::Implementation
             MemoryBarrier();InterlockedExchange(sequence,writing+1);
         }
         commit(value);
+        // Wake only after both the rig slot and pose mailbox are committed.
+        // The consumer still validates the epoch/frame; the event is no data.
+        if(poseReady)SetEvent(poseReady);
     }
 
     void reset()
@@ -173,6 +178,7 @@ struct PoseBridgePublisher::Implementation
             CloseHandle(mapping);
             mapping = nullptr;
         }
+        if(poseReady) {SetEvent(poseReady);CloseHandle(poseReady);poseReady=nullptr;}
         if (ownsMutex && producerMutex)
             ReleaseMutex(producerMutex);
         ownsMutex = false;
@@ -221,6 +227,7 @@ struct PoseBridgePublisher::Implementation
 
     LogFunction logger;
     HANDLE producerMutex = nullptr;
+    HANDLE poseReady=nullptr;
     HANDLE mapping = nullptr;
     PoseBridge* shared = nullptr;
     HANDLE rigMapping=nullptr;

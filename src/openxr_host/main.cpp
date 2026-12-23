@@ -20,7 +20,11 @@
 #include "solo_control_legend.h"
 #include "world_quad.h"
 #include "guitar_solo_interaction.h"
-#include "guitar_audio.h"
+#include "physical_feedback.h"
+#include "physical_cue_card.h"
+#include "sayings_wheel.h"
+#include "sayings_bank.h"
+#include "sayings_card.h"
 #include "pose_bridge.h"
 #include "presentation_cache.h"
 #include "rendered_ui_join.h"
@@ -593,6 +597,7 @@ struct PreparedGamePresentation
     };
     XrPosef uiPose {};
     bool quadPresentation = false;
+    unsigned activity=blvr_perf::UnknownActivity;
 };
 
 blvr_xr_host::GamePresentationKey makeGamePresentationKey(
@@ -678,8 +683,16 @@ public:
         createInputActions();
         createSwapchains();
         createRenderer();
+        for(unsigned hand=0;hand<2;++hand)for(unsigned cue=1;cue<=4;++cue)
+            physicalCueCard_.update(device_.Get(),hand*8+cue);
         if (gameMode_)
         {
+            const auto quoteBindings=BLVR::ActiveBindings();
+            sayingsReady_=sayingsBank_.load(eddieAssets().parent_path().parent_path()/"assets/sayings")&&
+                sayingsCard_.initialize(device_.Get(),sayingsBank_.labels(),quoteBindings);
+            sayingsLayoutSignature_=BLVR::ControlsSignature(quoteBindings);
+            logger_.write(sayingsReady_?"Eddie sayings: eight owned voice lines ready; hold both stick clicks to open":
+                "Eddie sayings: unavailable; run scripts/import_eddie_sayings.py against the owned installation");
             std::string failure;
             if (eddieLobby_.initialize(device_.Get(),context_.Get(),eddieAssets(),failure))
                 logger_.write("EddieLobby: loaded owned Eddie mesh, 212-bone rig, axe and guitar");
@@ -1389,6 +1402,8 @@ private:
                 uiWidth,
                 uiHeight,
                 "xrCreateSwapchain(UI quad)");
+            createColorSwapchain(sayingsSwapchain_,selectedFormat,blvr_xr_host::SayingsCard::Size,
+                blvr_xr_host::SayingsCard::Size,"xrCreateSwapchain(Eddie sayings)");
             std::ostringstream message;
             message << "XRHost: stationary UI swapchain="
                     << uiSwapchain_.width << 'x' << uiSwapchain_.height
@@ -1529,6 +1544,8 @@ private:
                     checkXr(xrEndSession(session_), "xrEndSession");
                     sessionRunning_ = false;
                     gamePresentationCache_.invalidate();
+                    leftArmHudVisibility_.reset();
+                    showLeftArmStatus_ = false;
                     referenceSpaceChangePending_ = false;
                     logger_.write("XRHost: session stopped");
                 }
@@ -1860,16 +1877,20 @@ private:
     {
         const blvr_xr_host::HapticCommand command =
             hapticBridge_.update();
+        const uint64_t now=GetTickCount64();
+        const bool focused=sessionState_==XR_SESSION_STATE_FOCUSED;
+        if(!focused)localHaptics_={};
         const bool active =
             command.active
             && sessionState_ == XR_SESSION_STATE_FOCUSED;
         const std::array<float, EyeCount> amplitudes {
-            active ? command.leftAmplitude : 0.0f,
-            active ? command.rightAmplitude : 0.0f
+            focused&&hapticTracked_[0] ? (std::max)(active?command.leftAmplitude:0.f,localHaptics_[0].sample(now)) : 0.f,
+            focused&&hapticTracked_[1] ? (std::max)(active?command.rightAmplitude:0.f,localHaptics_[1].sample(now)) : 0.f
         };
         if (command.producerEpoch == lastHapticEpoch_
             && command.commandId == lastHapticCommandId_
-            && amplitudes == lastHapticAmplitudes_)
+            && amplitudes == lastHapticAmplitudes_
+            && (amplitudes==std::array<float,EyeCount>{}||now-lastHapticRefresh_<30))
         {
             return;
         }
@@ -1883,7 +1904,7 @@ private:
             if (amplitudes[hand] > 0.0f)
             {
                 XrHapticVibration vibration { XR_TYPE_HAPTIC_VIBRATION };
-                vibration.duration = XR_INFINITE_DURATION;
+                vibration.duration = 60*1000*1000; // Finite lease: a stalled host cannot leave rumble running.
                 vibration.frequency = XR_FREQUENCY_UNSPECIFIED;
                 vibration.amplitude = amplitudes[hand];
                 result = xrApplyHapticFeedback(
@@ -1900,7 +1921,6 @@ private:
             }
             if (XR_FAILED(result))
             {
-                const uint64_t now = GetTickCount64();
                 if (lastHapticErrorLogTick_ == 0u
                     || now - lastHapticErrorLogTick_ >= 2000u)
                 {
@@ -1913,6 +1933,7 @@ private:
                 }
             }
         }
+        lastHapticRefresh_=now;
         lastHapticEpoch_ = command.producerEpoch;
         lastHapticCommandId_ = command.commandId;
         lastHapticAmplitudes_ = amplitudes;
@@ -1995,7 +2016,12 @@ private:
         }
 
         const auto& bindings=BLVR::ActiveBindings();
-        const bool recenterChord=BLVR::RecenterHeld(BLVR::TouchFromPose(frame),bindings);
+        const auto rawHostInput=BLVR::TouchFromPose(frame);
+        const bool recenterChord=BLVR::RecenterHeld(rawHostInput,bindings);
+        const bool recenterModifier=BLVR::TouchValue(rawHostInput,bindings.recenterModifier)>.5f;
+        const bool recenterClick=BLVR::TouchValue(rawHostInput,bindings.recenterClick)>.5f;
+        const unsigned recenterForward=recenterInputs_.update((recenterModifier?1u:0u)|(recenterClick?2u:0u),
+            viewsValid&&sessionState_==XR_SESSION_STATE_FOCUSED,GetTickCount64());
         if (recenterChord && !recenterChordDown_)
         {
             ++recenterRequestId_;
@@ -2007,42 +2033,116 @@ private:
         }
         recenterChordDown_ = recenterChord;
 
+        if(gameMode_&&sayingsReady_) {
+            const auto& raw=rawHostInput;
+            const uint64_t now=GetTickCount64();
+            const bool valid=viewsValid&&sessionState_==XR_SESSION_STATE_FOCUSED&&!recenterInputs_.owned&&
+                (frame.controllers[0].activeFlags&blvr_xr_bridge::ControllerGripPose)&&
+                (frame.controllers[1].activeFlags&blvr_xr_bridge::ControllerGripPose);
+            const int oldSelection=sayingsWheel_.selected;
+            float x=0,y=0;BLVR::StickValues(raw,bindings.radialStick,x,y);
+            const bool leftChord=BLVR::TouchValue(raw,bindings.sayingsLeft)>.5f;
+            const bool rightChord=BLVR::TouchValue(raw,bindings.sayingsRight)>.5f;
+            const float quoteConfirm=(std::max)(BLVR::TouchValue(raw,bindings.actions[BLVR::RadialAccept].input),
+                BLVR::TouchValue(raw,bindings.soloAcceptAlternate));
+            sayingsWheel_.update(leftChord&&rightChord,
+                quoteConfirm>(sayingsWheel_.confirmHeld?.25f:.65f),
+                BLVR::TouchValue(raw,bindings.actions[BLVR::Cancel].input)>.5f||raw.menu,x,y,valid,now,leftChord||rightChord);
+            if(!valid)sayingsBank_.silence();
+            if(sayingsWheel_.opened) {
+                const uint64_t signature=BLVR::ControlsSignature(bindings);
+                if(signature!=sayingsLayoutSignature_) {
+                    if(!sayingsCard_.initialize(device_.Get(),sayingsBank_.labels(),bindings)) {
+                        sayingsWheel_.reset();sayingsReady_=false;
+                        logger_.write("Eddie sayings: disabled after control-label texture update failed");
+                    }
+                    sayingsLayoutSignature_=signature;
+                }
+                logger_.write("Eddie sayings: wheel opened");
+                std::memcpy(&sayingsPose_,&frame.hmdPose,sizeof(sayingsPose_));
+                const auto offset=blvr_xr_host::rotateUiVector(sayingsPose_.orientation,{0,-.08f,-.85f});
+                sayingsPose_.position.x+=offset.x;sayingsPose_.position.y+=offset.y;sayingsPose_.position.z+=offset.z;
+                localHaptics_[0].trigger(.3f,now,45);localHaptics_[1].trigger(.3f,now,45);
+            }
+            if(sayingsWheel_.open&&sayingsWheel_.selected>=0&&sayingsWheel_.selected!=oldSelection)
+                localHaptics_[1].trigger(.16f,now,25);
+            if(sayingsWheel_.play>=0) {
+                const bool played=sayingsBank_.play(static_cast<unsigned>(sayingsWheel_.play),now);
+                localHaptics_[1].trigger(played?.45f:.12f,now,played?65:25);
+                logger_.write("Eddie sayings: selection="+std::to_string(sayingsWheel_.play)+(played?" queued":" busy"));
+            }
+            if(sayingsWheel_.consuming)frame.controllers[1].activeFlags|=BLVR::HostSayingsMetadata;
+            const unsigned rawChord=(leftChord?1u:0u)|(rightChord?2u:0u);
+            const unsigned forwarded=sayingsChord_.update(rawChord,valid,now);
+            // Leave unpressed analog bindings untouched. Only defer a real
+            // press, or replay the deliberate standalone tap after release.
+            if(leftChord||(forwarded&1u))BLVR::SetPoseInput(frame,bindings.sayingsLeft,
+                (forwarded&1u)?(leftChord?BLVR::TouchValue(raw,bindings.sayingsLeft):1.f):0.f);
+            if(rightChord||(forwarded&2u))BLVR::SetPoseInput(frame,bindings.sayingsRight,
+                (forwarded&2u)?(rightChord?BLVR::TouchValue(raw,bindings.sayingsRight):1.f):0.f);
+        }
+
+        // Both arbiters read the same raw inputs: their shared stick click
+        // incurs one overlap window, never two serial delays. A consumed
+        // recenter chord cannot leak Menu/Start into the native frontend.
+        if(recenterModifier&&!(recenterForward&1u))BLVR::SetPoseInput(frame,bindings.recenterModifier,0);
+        if(recenterClick&&!(recenterForward&2u))BLVR::SetPoseInput(frame,bindings.recenterClick,0);
+        if(!recenterModifier&&(recenterForward&1u))BLVR::SetPoseInput(frame,bindings.recenterModifier,1);
+        if(!recenterClick&&(recenterForward&2u)&&!sayingsWheel_.consuming)BLVR::SetPoseInput(frame,bindings.recenterClick,1);
+
         if (gameMode_ && eddieLobby_.ready() && viewsValid)
         {
             const uint64_t tick=GetTickCount64();
-            const float seconds=lastLobbyTick_ ? static_cast<float>(tick-lastLobbyTick_)*.001f : 1.f/90;
-            lastLobbyTick_=tick;
+            // GetTickCount64 can repeat at 90 Hz (its clock is often ~15 ms).
+            // A false zero delta reset armed shoulder grabs and swing history.
+            const int64_t poseTick=blvr_perf::now();
+            const float seconds=lastLobbyTick_ ? static_cast<float>(
+                double(poseTick-lastLobbyTick_)/(blvr_perf::recorder().ticksPerMs*1000.0)) : 1.f/90;
+            lastLobbyTick_=poseTick;
             const bool nativeBuildWheel=(nativeUi_.flags()&blvr_ui_bridge::BuildRadial)!=0;
-            if(nativeBuildWheel) soloInteraction_.reset();
-            else if(enteredWorld_&&!nativeDriving_) soloInteraction_.prepare(frame,nativeUi_.flags(),tick);
+            const bool nativePaused=(nativeUi_.flags()&blvr_ui_bridge::PauseMenu)!=0;
+            if(nativePaused||nativeBuildWheel||nativeDriving_||!enteredWorld_||sayingsWheel_.consuming||
+               !(frame.flags&blvr_xr_bridge::PoseBridgeHmdValid)||
+               !(frame.controllers[1].activeFlags&blvr_xr_bridge::ControllerGripPose))soloInteraction_.reset();
+            else soloInteraction_.prepare(frame,nativeUi_.flags(),tick);
             eddieLobby_.update(frame,seconds,!enteredWorld_,nativeUi_.flags(),nativeDriving_);
             blvr_xr_host::UiMounts mounts{};
             eddieLobby_.exportUiMounts(mounts);
             locatedViewHistory_[frame.frameId%locatedViewHistory_.size()].uiMounts=mounts;
             std::array<blvr_xr_host::UiMounts,EyeCount> contactMounts{};
             nativeUiInteraction_.read(gameFrame_,poseBridge_.epoch(),frame,contactMounts);
-            if(enteredWorld_&&!nativeDriving_&&!nativeBuildWheel && soloInteraction_.touch(frame,contactMounts,nativeUi_.panels(),nativeUi_.flags(),tick)) {
+            if(enteredWorld_&&!nativePaused&&!nativeDriving_&&!nativeBuildWheel&&!sayingsWheel_.consuming && soloInteraction_.touch(frame,contactMounts,nativeUi_.panels(),nativeUi_.flags(),tick)) {
                 std::ostringstream message;
                 message<<"XRHost: guitar headstock fingertip selected native solo wedge transaction="<<gameFrame_.transactionId
                     <<" source="<<gameFrame_.sourceFrameId[0]<<'/'<<gameFrame_.sourceFrameId[1]
                     <<" pose="<<gameFrame_.poseSequence[0]<<'/'<<gameFrame_.poseSequence[1];
                 logger_.write(message.str());
             }
+            if(soloInteraction_.acceptedThisFrame())localHaptics_[1].trigger(.32f,tick,45);
             const unsigned weapon=eddieLobby_.selectedWeapon();
             const unsigned physicalAction=eddieLobby_.physicalAction();
-            static blvr_xr_host::GuitarAudio guitarAudio;
+            for(unsigned hand=0;hand<2;++hand) {
+                const unsigned cue=eddieLobby_.shoulderCue(hand);
+                if(cue) {
+                    localHaptics_[hand].trigger(cue==1?.22f:cue==2?.45f:.75f,tick,cue<=2?45:110);
+                    physicalCue_=hand*8+cue;physicalCueUntil_=tick+2200;
+                }
+            }
             if(eddieLobby_.placementEvent())logger_.write(eddieLobby_.placementEvent()==1?
                 "Guitar: body placement saved; release keeps the instrument here":
                 "Guitar: could not save body placement; check file permissions or reset placement in VR settings");
-            if(eddieLobby_.jamNote()&&!(nativeUi_.flags()&(blvr_ui_bridge::SoloNotes|blvr_ui_bridge::SoloRadial|blvr_ui_bridge::BuildRadial)))
-                guitarAudio.pluck(eddieLobby_.jamNote());
+            // Guitar audio belongs to the native action below. Never layer a
+            // host-generated note over attacks, timed solos or blocked actions.
             if(eddieLobby_.fretting()) {
                 frame.controllers[1].activeFlags|=BLVR::GuitarFretMetadata;
                 frame.controllers[0].reserved[0]=eddieLobby_.fretNote();
             }
             static unsigned previousPhysicalAction=0;
-            if(physicalAction&&!previousPhysicalAction)
+            if(physicalAction&&!previousPhysicalAction) {
+                localHaptics_[1].trigger(physicalAction==1?.42f:.25f+.4f*eddieLobby_.strokeStrength(),tick,physicalAction==1?85:38);
+                if(physicalAction==2&&eddieLobby_.fretting())localHaptics_[0].trigger(.16f,tick,45);
                 logger_.write(physicalAction==2?"XRHost: right picking hand crossed guitar strings":"XRHost: right hand swung axe");
+            }
             previousPhysicalAction=physicalAction;
             // Keep the original triggers: they are also targeting, vehicle
             // throttle/brake and co-op attacks. Both grips own Earthshaker.
@@ -2054,7 +2154,7 @@ private:
             if(nativeBuildWheel) frame.controllers[1].activeFlags|=BLVR::BuildRadialMetadata;
             if(nativeDriving_) frame.controllers[1].activeFlags|=BLVR::DrivingMetadata;
             float wheel=0;
-            if(vehicleSteering_.update(frame,enteredWorld_&&nativeDriving_&&!recenterChord,seconds,wheel)) {
+            if(vehicleSteering_.update(frame,enteredWorld_&&nativeDriving_&&!recenterChord&&!sayingsWheel_.consuming,seconds,wheel)) {
                 frame.controllers[1].activeFlags|=BLVR::WheelSteeringMetadata;
                 std::memcpy(&frame.controllers[0].reserved[0],&wheel,sizeof(wheel));
             }
@@ -2078,6 +2178,11 @@ private:
         blvr_xr_bridge::RigFrame rig{};
         const bool haveRig=eddieLobby_.ready()&&eddieLobby_.exportRig(rig);
         poseBridge_.publish(frame,haveRig?&rig:nullptr);
+        for(unsigned hand=0;hand<2;++hand) {
+            hapticTracked_[hand]=(frame.flags&blvr_xr_bridge::PoseBridgeHmdValid)&&
+                (frame.controllers[hand].activeFlags&blvr_xr_bridge::ControllerGripPose);
+            if(!hapticTracked_[hand])localHaptics_[hand]={};
+        }
         updateHaptics();
         if (!loggedInput_)
         {
@@ -2148,6 +2253,12 @@ private:
             ++referenceSpaceGeneration_;
         gamePresentationCache_.invalidate();
         nativeUiInteraction_.clear();
+        sayingsWheel_.reset();
+        leftArmHudVisibility_.reset();
+        showLeftArmStatus_ = false;
+        sayingsChord_.reset();
+        recenterInputs_.reset();
+        sayingsBank_.silence();
         menuQuadLatch_.reset();
         for (LocatedViewSample& sample : locatedViewHistory_)
             sample = LocatedViewSample {};
@@ -2255,7 +2366,7 @@ private:
 
         bool rendered = false;
         const XrCompositionLayerBaseHeader* submittedLayer = nullptr;
-        std::array<const XrCompositionLayerBaseHeader*, 3> submittedLayers{};
+        std::array<const XrCompositionLayerBaseHeader*, 4> submittedLayers{};
         uint32_t submittedLayerCount = 0;
         XrCompositionLayerProjection backgroundLayer = projectionLayer;
         backgroundLayer.views = lastWorldViews_.data();
@@ -2281,18 +2392,24 @@ private:
             const bool hadControlCard=controlCardView_!=nullptr;
             controlCardView_=!rigRoom && gameFrame_ ? controlCard_.update(device_.Get(),context_.Get(),
                 gameFrame_.producerPid,gameFrame_.producerEpoch):nullptr;
+            // A tutorial is content for the left-arm overlay, not a reason to
+            // replace valid stereo gameplay with a screen in a black void.
+            // Only the producer can classify its pixels as frontend/cinema.
             const bool uiQuad =
                 gameMode_
                 && gameFrame_
-                && (controlCardView_ || gameFrame_.presentationMode
-                    == blvr_xr_bridge::PresentationMode::UiQuad);
+                && gameFrame_.presentationMode
+                    == blvr_xr_bridge::PresentationMode::UiQuad;
             const bool quadPresentation = uiQuad;
             const bool hadNativeHud = nativeUiView_ != nullptr;
             nativeUiView_ = !rigRoom && !quadPresentation && gameFrame_
                 ? nativeUi_.update(device_.Get(), context_.Get(),
                     gameFrame_.producerPid, gameFrame_.producerEpoch) : nullptr;
             if(hadControlCard!=(controlCardView_!=nullptr)) gamePresentationCache_.invalidate();
-            const bool redrawHud = hadNativeHud || nativeUiView_ != nullptr || hadControlCard || controlCardView_;
+            const bool cueVisible=physicalCue_&&GetTickCount64()<physicalCueUntil_;
+            const bool redrawHud = hadNativeHud || nativeUiView_ != nullptr || hadControlCard || controlCardView_
+                || cueVisible || physicalCueWasVisible_;
+            physicalCueWasVisible_=cueVisible;
             const bool menuQuadWasLatched =
                 menuQuadLatch_.active();
             const bool uiQuadPoseReady =
@@ -2389,6 +2506,7 @@ private:
                 nativeUiInteraction_.clear();
             }
 
+            perfActivity_=reusedGamePresentation?cachedPresentation.activity:blvr_perf::UnknownActivity;
             gameFramePoseMatched_ =
                 reusedGamePresentation
                 || !gameMode_
@@ -2459,6 +2577,7 @@ private:
                             }
                         }
                         nativeDriving_=drivingHands[0]&&drivingHands[1];
+                        if(uiMatched[0]&&uiMatched[1])perfActivity_=nativeDriving_?blvr_perf::Driving:blvr_perf::OnFoot;
                         uint64_t& lastPoseLogTransaction =
                             gameFrame_.parentDualStereo
                                 ? lastParentDualPoseLogTransaction_
@@ -2626,6 +2745,14 @@ private:
                     waitForSwapchainImageReady(swapchain.handle,"wait Eddie room");
                     eddieLobby_.render(swapchain.renderTargetViews.at(index).Get(),swapchain.width,swapchain.height,
                         views[eye],gameFrame_?gameFrame_.eyeViews[gameFrame_.uiEye]:nullptr);
+                    if(physicalCue_&&GetTickCount64()<physicalCueUntil_) {
+                        auto* cueTarget=swapchain.renderTargetViews.at(index).Get();
+                        context_->OMSetRenderTargets(1,&cueTarget,nullptr);
+                        blvr_xr_host::UiMounts mounts{};
+                        if(eddieLobby_.exportUiMounts(mounts,true)&&(mounts.validMask&(1u<<blvr_xr_host::AbovePalm)))
+                            if(auto* card=physicalCueCard_.update(device_.Get(),physicalCue_))
+                                worldQuad_.draw(device_.Get(),context_.Get(),card,views[eye],mounts.poses[blvr_xr_host::AbovePalm],.48f,.066f);
+                    }
                     XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
                     checkXr(xrReleaseSwapchainImage(swapchain.handle,&release),"release Eddie room");
                     projectionViews[eye].pose=views[eye].pose;
@@ -2683,6 +2810,7 @@ private:
                         PreparedGamePresentation prepared {};
                         prepared.submittedViews = submittedViews;
                         prepared.uiMounts = activeUiMounts_;
+                        prepared.activity = perfActivity_;
                         prepared.quadPresentation = false;
                         commitGamePresentation(
                             presentationKey,
@@ -2730,6 +2858,18 @@ private:
             }
         }
 
+        XrCompositionLayerQuad sayingsLayer{XR_TYPE_COMPOSITION_LAYER_QUAD};
+        if(frameState.shouldRender&&viewsValid&&sayingsReady_&&sayingsWheel_.open) {
+            renderGameTexture(sayingsSwapchain_,sayingsCard_.view(sayingsWheel_.selected),
+                blvr_xr_host::SayingsCard::Size,blvr_xr_host::SayingsCard::Size,false,true);
+            sayingsLayer.space=space_;sayingsLayer.eyeVisibility=XR_EYE_VISIBILITY_BOTH;
+            sayingsLayer.layerFlags=XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT|XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
+            sayingsLayer.pose=sayingsPose_;sayingsLayer.size={.70f,.70f};
+            sayingsLayer.subImage.swapchain=sayingsSwapchain_.handle;
+            sayingsLayer.subImage.imageRect={{0,0},{static_cast<int32_t>(sayingsSwapchain_.width),static_cast<int32_t>(sayingsSwapchain_.height)}};
+            submittedLayers[submittedLayerCount++]=reinterpret_cast<const XrCompositionLayerBaseHeader*>(&sayingsLayer);
+            rendered=true;
+        }
         XrFrameEndInfo endInfo { XR_TYPE_FRAME_END_INFO };
         gpuProfiler.end(context_.Get(),gpuSample);
         endInfo.displayTime = frameState.predictedDisplayTime;
@@ -2739,7 +2879,9 @@ private:
         { blvr_perf::Scope cost(blvr_perf::XrEnd);
           checkXr(xrEndFrame(session_, &endInfo), "xrEndFrame"); }
         blvr_perf::recorder().finish("host",frameCounter_+1,gameFrame_?gameFrame_.transactionId:0,
-            gameFrame_&&gameFrame_.presentationMode==blvr_xr_bridge::PresentationMode::WorldStereo?1u:0u);
+            gameFrame_&&gameFrame_.presentationMode==blvr_xr_bridge::PresentationMode::WorldStereo?1u:0u,0,
+            gameFrame_&&gameFrame_.presentationMode==blvr_xr_bridge::PresentationMode::WorldStereo?perfActivity_:blvr_perf::UnknownActivity,
+            gameFrame_?gameFrame_.sourceFrameId[0]:0,gameFrame_?gameFrame_.transactionId:0,gameFrame_?gameFrame_.producerEpoch:0);
         ++frameCounter_;
         return rendered;
     }
@@ -2798,7 +2940,8 @@ private:
 
         const float black[4] = { 0.0f, 0.0f, 0.0f, preserveAlpha ? 0.0f : 1.0f };
         context_->ClearRenderTargetView(renderTarget, black);
-        if (gameFrame_ && sourceView)
+        // Host-owned surfaces remain available before the first retail frame.
+        if (sourceView)
         {
             GameConstants constants {};
             constants.sourceAndViewport[0] =
@@ -2841,12 +2984,18 @@ private:
 
         if(hudEye && controlCardView_) {
             const auto& mounts=activeUiMounts_[hudEyeIndex];
-            if(mounts.validMask&(1u<<blvr_xr_host::AbovePalm))
+            if(mounts.validMask&(1u<<blvr_xr_host::AbovePalm)) {
+                blvr_xr_host::AttachedUiPanel panel;
+                panel.width=.70f;panel.height=panel.width*controlCard_.height()/controlCard_.width();
+                panel.localOffset={.20f,0,-.30f};
                 worldQuad_.draw(device_.Get(),context_.Get(),controlCardView_,*hudEye,
-                    mounts.poses[blvr_xr_host::AbovePalm],.84f,.84f*controlCard_.height()/controlCard_.width());
+                    blvr_xr_host::attachedUiPanelPose(panel,mounts.poses[blvr_xr_host::AbovePalm]),panel.width,panel.height);
+            }
         } else if (hudEye && nativeUiView_) {
             const auto& mounts=activeUiMounts_[hudEyeIndex];
+            if(hudEyeIndex==0)showLeftArmStatus_=leftArmHudVisibility_.update(hudEye->pose,mounts,GetTickCount64());
             for(const auto& panel:nativeUi_.panels()) {
+                if(panel.mount==blvr_xr_host::LeftForearm&&!showLeftArmStatus_)continue;
                 if(!(mounts.validMask&(1u<<panel.mount))) continue;
                 worldQuad_.draw(device_.Get(), context_.Get(), nativeUiView_, *hudEye,
                     blvr_xr_host::attachedUiPanelPose(panel,mounts.poses[panel.mount]),
@@ -2860,8 +3009,16 @@ private:
                     worldQuad_.draw(device_.Get(),context_.Get(),legend,*hudEye,pose,.66f,.091f);
             }
             if (!loggedNativeUi_) {
-                logger_.write("XRHost: native UI attached to forearms/palm/guitar; both eyes use the exact captured rig pose; no face HUD");
+                logger_.write("XRHost: contextual information on left arm; guitar UI uses exact rendered instrument pose");
                 loggedNativeUi_ = true;
+            }
+        }
+        if(hudEye && !controlCardView_ && physicalCue_ && GetTickCount64()<physicalCueUntil_) {
+            const auto& mounts=activeUiMounts_[hudEyeIndex];
+            if(mounts.validMask&(1u<<blvr_xr_host::AbovePalm)) {
+                if(auto* card=physicalCueCard_.update(device_.Get(),physicalCue_))
+                    worldQuad_.draw(device_.Get(),context_.Get(),card,*hudEye,
+                        mounts.poses[blvr_xr_host::AbovePalm],.48f,.066f);
             }
         }
         XrSwapchainImageReleaseInfo releaseInfo {
@@ -3046,6 +3203,7 @@ private:
         poseBridge_.reset();
         stopAllHaptics();
         hapticBridge_.reset();
+        localHaptics_={};
 
         const auto destroySwapchain = [](ColorSwapchain& swapchain) {
             swapchain.renderTargetViews.clear();
@@ -3063,6 +3221,7 @@ private:
             destroySwapchain(swapchain);
         }
         destroySwapchain(uiSwapchain_);
+        destroySwapchain(sayingsSwapchain_);
 
         constantBuffer_.Reset();
         gameConstantBuffer_.Reset();
@@ -3135,20 +3294,38 @@ private:
     ID3D11ShaderResourceView* nativeUiView_ = nullptr;
     blvr_xr_host::GuitarSoloInteraction soloInteraction_;
     std::array<blvr_xr_host::UiMounts,EyeCount> activeUiMounts_{};
+    blvr_xr_host::LeftArmHudVisibility leftArmHudVisibility_;
+    bool showLeftArmStatus_=false;
     blvr_xr_host::RenderedUiInteractionPair nativeUiInteraction_;
     bool loggedDrivingUi_=false;
     uint64_t missingNativeUiPairs_=0,lastNativeUiMissTick_=0;
     bool nativeDriving_=false;
+    unsigned perfActivity_=blvr_perf::UnknownActivity;
     blvr_xr_host::VehicleSteering vehicleSteering_;
     std::array<XrCompositionLayerProjectionView, EyeCount> lastWorldViews_{};
     bool lastWorldValid_ = false;
     bool loggedNativeUi_ = false;
     uint64_t presentationEpoch_ = 0;
     blvr_xr_host::HapticBridge hapticBridge_;
+    blvr_xr_host::PhysicalCueCard physicalCueCard_;
+    blvr_xr_host::SayingsWheel sayingsWheel_;
+    blvr_xr_host::SayingsChord sayingsChord_;
+    blvr_xr_host::SayingsChord recenterInputs_;
+    blvr_xr_host::SayingsBank sayingsBank_;
+    blvr_xr_host::SayingsCard sayingsCard_;
+    XrPosef sayingsPose_{{0,0,0,1},{0,0,0}};
+    bool sayingsReady_=false;
+    uint64_t sayingsLayoutSignature_=0;
+    unsigned physicalCue_=0;
+    bool physicalCueWasVisible_=false;
+    uint64_t physicalCueUntil_=0;
+    std::array<blvr_xr_host::FeedbackPulse,2> localHaptics_{};
+    uint64_t lastHapticRefresh_=0;
+    std::array<bool,2> hapticTracked_{};
     blvr_xr_host::PoseBridgePublisher poseBridge_;
     blvr_xr_host::StationaryMenuQuadLatch menuQuadLatch_;
     blvr_xr_host::EddieLobby eddieLobby_;
-    uint64_t lastLobbyTick_=0;
+    int64_t lastLobbyTick_=0;
     bool enteredWorld_=false;
     blvr_xr_host::GamePresentationCache<PreparedGamePresentation>
         gamePresentationCache_;
@@ -3157,6 +3334,7 @@ private:
     std::vector<XrViewConfigurationView> viewConfigurationViews_;
     std::array<ColorSwapchain, EyeCount> swapchains_;
     ColorSwapchain uiSwapchain_;
+    ColorSwapchain sayingsSwapchain_;
     std::array<XrPath, EyeCount> hands_ {};
     std::array<XrSpace, EyeCount> gripSpaces_ {};
     std::array<XrSpace, EyeCount> aimSpaces_ {};

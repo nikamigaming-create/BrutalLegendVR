@@ -1,11 +1,25 @@
 # BLVR Touch controls
 
-Run **Remap Controls.cmd** to edit all **51 native actions + 20 VR controls**,
+Run **Remap Controls.cmd** to edit all **51 native actions + 22 VR controls**,
 or edit **controls.ini**. Saved changes reload during play within 250 ms;
 invalid edits retain the last working layout. Release held buttons after
 saving. Chords, equipment, wheel/support grips, recenter and all four stick
 roles can be reassigned. The tables below show defaults. Native gameplay
 contexts and scripted locks still apply.
+
+**Shoulder equipment:** right shoulder for axe, left shoulder for guitar. Reach
+back, squeeze, then pull forward. Return to the same shoulder and release to
+stow. Native campaign ownership still applies. Entry, grab, selection and stow
+have separate palm cues and haptic pulses.
+
+**Eddie sayings:** hold both stick clicks for 150 ms and release. Choose a wedge
+with the radial stick, speak with radial accept (default A) or the solo alternate
+(right trigger), and cancel with B or Menu. The wheel remains available in game
+and vehicles when tracking/focus are valid and the owned voice bank is imported.
+It temporarily owns gameplay inputs. Release both opening inputs, confirmation,
+cancel and the radial stick to return control. Remap the opening chord using
+`sayings_left` and `sayings_right`. The eight voice clips are local imports, never
+part of the source distribution.
 
 Command-scoped actions require your configured command chord. Use ordinary
 bindings for combat and solos: command mode reserves those inputs for stage
@@ -38,7 +52,7 @@ fingers; this mode uses no bare-hand tracking. Release left grip to detach.
 The right hand picks across the strings and holds the axe. X equips/stows the
 axe and Y equips/stows the guitar when the neck is free. While fretting, X/Y
 operate the fingers and keep the guitar equipped. Guitar height, distance,
-neck angle, upward string-face angle and volume can be adjusted in VR settings.
+neck angle and upward string-face angle can be adjusted in VR settings.
 Use **Reset guitar placement** to return to these settings. Saving a changed
 height, distance or angle also resets the manually placed guitar.
 While driving, hold right grip to grab the wheel, then turn your hand around
@@ -66,7 +80,7 @@ brakes/reverses.
 | Choose a solo | Touch its wedge with the right index finger, or right stick plus A/right trigger |
 | Play solo with buttons | A = note 1, X = note 2, Y = note 3 |
 | Play solo physically | Strum with the right hand on each beat; while fretting, left trigger / X / Y select note 1 / 2 / 3; with the neck free, the next authored note is selected automatically |
-| Jam outside a solo | Pick across the strings, slide the held neck, or change the fretting fingers shortly after a stroke |
+| Guitar outside a solo | Pick across the strings to request the game's guitar attack; its native action supplies the sound. Fretting or sliding alone produces no extra audio |
 | Pause / journal | Left Menu |
 | Recenter | Left Menu + right stick click |
 | Drive | Right grip + hand turn, or left stick; right trigger accelerates, left trigger brakes/reverses |
@@ -84,8 +98,9 @@ Menu** for Start. Wait for each native page before making the next selection.
 These are the default inputs; the menu labels follow your saved remaps.
 
 Repeated physical solo notes require separate strokes. Moving only the fretting
-hand does not create a new strum. After a jam stroke, sliding or pressing a
-different fretting finger can sound another note for 0.8 seconds. Either grip can remain held during a timed solo;
+hand does not create a new strum. The game's guitar attack or timed solo action
+supplies its original audio; no host-generated pluck or slide note is added.
+Either grip can remain held during a timed solo;
 the picking hand stays free. Strokes up to about 23 cm from the string plane
 are accepted. The game's rhythm windows and success rules still apply. When
 the neck is held, the index / middle / ring fingers select native note 1 / 2 / 3.
@@ -99,8 +114,10 @@ right-stick directions to playlist show/toggle/next/previous, right stick click 
 rewind, B to beacon/alternate camera, A/B to menu shoulders, and triggers to
 menu pages/co-op attacks. The game chooses the applicable contextual action.
 
-Gameplay status and menus attach to the forearms or above the left palm. Turn
-the palm up to read it. Solo selection and timed notes attach to the guitar
+Gameplay status is hidden during ordinary play. Raise the left forearm towards
+your eyes for 150 ms to reveal status; lower it to hide it. Necessary prompts
+and opened menus use the left arm/palm. There is no floating or face-mounted
+gameplay HUD. Turn the left palm up to read an opened menu. Solo selection and timed notes attach to the guitar
 headstock; bring the instrument into view. Gameplay panels require matching
 rendered attachment data for both eyes. When either eye lacks it, panels are
 withheld together rather than composed at a stale tracked-hand position.
@@ -108,11 +125,12 @@ The 3D world remains present. The opening room uses its own tracked rig.
 Central native popup menus extend 20 cm inward and 30 cm farther from the
 rendered left-palm plane, preserving their complete source crop and aspect.
 This frames the full pause row in both simulator eyes at a neutral pose.
-The game hides the row after 450 idle Flash frames. A native button or stick
-input wakes it; head or palm motion alone does not. B, Menu/Start or Back
-from the idle page returns to the game. A fresh 10.5-second stereo take keeps
-the complete row visible during head and palm movement. Its small labels still
-need physical readability checks; other menus have not all been accepted.
+The native pause row normally fades after 450 idle Flash frames. VR retains its
+last complete pixels while the native manager still reports Pause open; closing
+Pause clears that retention. Controls and distant objective text use separate
+crops on the same left-palm attachment, so blank desktop space does not shrink
+the controls. B, Menu/Start or Back returns to the game. Physical readability
+and complete coverage of other menus still need acceptance.
 
 If a grip loses tracking, the affected arm and equipment follow the current
 native game pose. Equipment selection is retained, generated attack and UI

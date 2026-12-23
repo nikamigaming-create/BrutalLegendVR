@@ -43,7 +43,8 @@ position and yaw; no body tracker is required.
    VR settings can reset it.
 3. While attached, left trigger curls the index finger, X the middle finger and
    Y the ring finger. These inputs retain the equipped guitar.
-4. Stroke the strings with the right hand to play original synthesized notes.
+4. Stroke the strings with the right hand. Preview 3 added synthesized notes;
+   current development removes that layer and uses native guitar-action audio.
    Finger changes can also sound after a recent stroke.
 
 Touch inputs estimate finger poses. Independent bare-finger tracking is not

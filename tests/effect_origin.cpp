@@ -125,5 +125,34 @@ int main() {
     Check(!BLVR::EffectApplyRibbonRoot(vertices[0],8,5,rootCenter,rootDirection,backup),"nonidentical padding cannot disguise a historical vertex");
     std::memcpy(vertices,originalVertices,sizeof(vertices));vertices[5][0]=1;
     Check(!BLVR::EffectApplyRibbonRoot(vertices[0],8,5,rootCenter,rootDirection,backup),"nonzero root center rejects an unproven packed layout");
+    uint8_t births[3][64]{},nativeBirths[3][64]{};
+    for(unsigned i=0;i<3;++i) {
+        const float position[]{0,0,0},velocity[]{0,2,0};
+        std::memcpy(births[i],position,12);std::memcpy(births[i]+0x10,velocity,12);
+        std::memcpy(births[i]+0x30,normal,12);
+        births[i][0xc]=17;births[i][0x1c]=23;births[i][0x28]=91;births[i][0x3c]=5;
+    }
+    std::memcpy(nativeBirths,births,sizeof(births));
+    Check(BLVR::EffectRibbonBirthEligible(ribbon,53,1,3,1000),"verified birth range accepted");
+    rejected=ribbon;rejected.rebound=326;
+    Check(!BLVR::EffectRibbonBirthEligible(rejected,53,1,3,1000),"world rebound cannot become attached births");
+    rejected=ribbon;rejected.flags=0x20180;
+    Check(!BLVR::EffectRibbonBirthEligible(rejected,53,1,3,1000),"unobserved particle lifetime mode rejected");
+    Check(BLVR::EffectTransformRibbonBirths(births[0],1,3,ribbon.emitter,native,tracked),"births move to the emitted tracked pose");
+    Check(!std::memcmp(births[0],nativeBirths[0],64),"previous world-space trail stays byte-identical");
+    for(unsigned i=1;i<3;++i) {
+        float position[3],velocity[3],direction[3];
+        std::memcpy(position,births[i],12);std::memcpy(velocity,births[i]+0x10,12);std::memcpy(direction,births[i]+0x30,12);
+        Check(std::fabs(position[0]+.6f)<.00001f&&std::fabs(position[1]+.8f)<.00001f&&std::fabs(position[2]+.2f)<.00001f,
+            "birth retains authored offset in current emitter-relative coordinates");
+        Check(std::fabs(velocity[0]+2)<.00001f&&std::fabs(velocity[1])<.00001f&&std::fabs(direction[0]+1)<.00001f,
+            "birth velocity and ribbon direction follow weapon orientation");
+        for(unsigned b=0;b<64;++b)if((b>=12&&b<16)||(b>=28&&b<48)||b>=60)
+            Check(births[i][b]==nativeBirths[i][b],"birth age, width, colour and lifetime stay native");
+    }
+    std::memcpy(births,nativeBirths,sizeof(births));
+    const float nan=NAN;std::memcpy(births[2],&nan,4);uint8_t invalidBirths[3][64];std::memcpy(invalidBirths,births,sizeof(births));
+    Check(!BLVR::EffectTransformRibbonBirths(births[0],1,3,ribbon.emitter,native,tracked)&&
+        !std::memcmp(births,invalidBirths,sizeof(births)),"invalid later birth rejects the complete batch without partial edits");
     std::puts("PASS: particle world/eye origin; exact attachment lineage; tracked appended ribbon root preserves history, offsets, stereo world point, lifetime bytes and restoration");
 }

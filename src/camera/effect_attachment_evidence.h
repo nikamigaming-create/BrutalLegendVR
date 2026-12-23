@@ -66,6 +66,50 @@ inline bool EffectRibbonRootEligible(const EffectAttachmentEvidence& source,uint
         source.historyVertices>0&&source.historyVertices<=4096&&packetVertices==source.historyVertices+1&&
         now>=source.observedAt&&now-source.observedAt<=250&&EffectAttachmentMatchesEmitter(source);
 }
+inline bool EffectRibbonBirthEligible(const EffectAttachmentEvidence& source,uint32_t weapon,
+    uint32_t oldCount,uint32_t count,uint64_t now) {
+    return source.identity.pool&&source.identity.system&&weapon!=0xffffffffu&&
+        source.parent==weapon&&source.owner==weapon&&source.rebound==0xffffffffu&&
+        source.bone==0xff&&source.alternateBone==0xff&&
+        (source.flags==0x201a0u||source.flags==0x201e0u)&&oldCount<count&&count<=4096&&count-oldCount<=64&&
+        now>=source.observedAt&&now-source.observedAt<=250&&EffectAttachmentMatchesEmitter(source);
+}
+// Change only newly emitted ribbon vertices. Their positions are relative to
+// the current native emitter; velocity and the ribbon axis are vectors. Age,
+// width, colour and lifetime stay native, as do all pre-existing particles.
+inline bool EffectTransformRibbonBirths(uint8_t* vertices,uint32_t oldCount,uint32_t count,
+    const float emitter[3],const float nativeWorld[16],const float trackedWorld[16]) {
+    if(!vertices||oldCount>=count||count>4096||count-oldCount>64)return false;
+    for(int k=0;k<16;++k)if(!std::isfinite(nativeWorld[k])||!std::isfinite(trackedWorld[k]))return false;
+    const int affineIndices[]{3,7,11};
+    for(int k:affineIndices)if(std::fabs(nativeWorld[k])>.00001f||std::fabs(trackedWorld[k])>.00001f)return false;
+    if(std::fabs(nativeWorld[15]-1)>.00001f||std::fabs(trackedWorld[15]-1)>.00001f)return false;
+    float inverse[16]{},trackedInverse[16]{},delta[16]{};
+    if(!InvertCameraMatrix(nativeWorld,inverse)||!InvertCameraMatrix(trackedWorld,trackedInverse))return false;
+    MultiplyCameraMatrices(inverse,trackedWorld,delta);
+    float transformed[64][9]{};
+    for(uint32_t i=oldCount;i<count;++i) {
+        float p[3],v[3],d[3];const auto* particle=vertices+i*64;
+        std::memcpy(p,particle,12);std::memcpy(v,particle+0x10,12);std::memcpy(d,particle+0x30,12);
+        auto* out=transformed[i-oldCount];float shiftSq=0,directionSq=0;
+        for(int k=0;k<3;++k) {
+            if(!std::isfinite(emitter[k])||!std::isfinite(p[k])||!std::isfinite(v[k])||!std::isfinite(d[k]))return false;
+            out[k]=(p[0]+emitter[0])*delta[k]+(p[1]+emitter[1])*delta[4+k]+(p[2]+emitter[2])*delta[8+k]+delta[12+k]-emitter[k];
+            out[3+k]=v[0]*delta[k]+v[1]*delta[4+k]+v[2]*delta[8+k];
+            out[6+k]=d[0]*delta[k]+d[1]*delta[4+k]+d[2]*delta[8+k];
+            if(!std::isfinite(out[k])||!std::isfinite(out[3+k])||!std::isfinite(out[6+k]))return false;
+            shiftSq+=(out[k]-p[k])*(out[k]-p[k]);directionSq+=out[6+k]*out[6+k];
+        }
+        if(!std::isfinite(shiftSq)||shiftSq>16||!std::isfinite(directionSq)||directionSq<.000001f)return false;
+        const float scale=1/std::sqrt(directionSq);for(int k=0;k<3;++k)out[6+k]*=scale;
+    }
+    // Commit only after the entire birth range passes validation.
+    for(uint32_t i=oldCount;i<count;++i) {
+        auto* particle=vertices+i*64;const auto* out=transformed[i-oldCount];
+        std::memcpy(particle,out,12);std::memcpy(particle+0x10,out+3,12);std::memcpy(particle+0x30,out+6,12);
+    }
+    return true;
+}
 // Transform only a newly appended emitter endpoint. The packet emitter and
 // every earlier particle remain in their original world coordinate system.
 inline bool EffectRibbonRootDelta(const float emitter[3],const float nativeWorld[16],

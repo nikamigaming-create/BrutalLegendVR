@@ -319,7 +319,7 @@ def parse_rendered_ui_pair(frame_data, native_frames, pose_data, now_tick_ms,
                 or not content_sequence or content_sequence & 1 or content_pid != pid or content_epoch != epoch
                 or not 0 < ui_width <= 1280 or not 0 < ui_height <= 720 or row_bytes != ui_width * 4
                 or not content_tick or not 0 <= now_tick_ms - content_tick <= 150
-                or not content_source or not samples or content_flags & ~7):
+                or not content_source or not samples or content_flags & ~15):
             raise RuntimeError('No fresh native UI content from the diagnostic game')
         # HUD content is allowed to refresh on a retained world image. Preserve
         # its separate source stamp; only the rendered contact geometry joins eyes.

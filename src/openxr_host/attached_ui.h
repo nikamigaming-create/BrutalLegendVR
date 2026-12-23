@@ -6,6 +6,52 @@
 #include <vector>
 
 namespace blvr_xr_host {
+inline bool hasNativePauseControls(const uint8_t* bgra,uint32_t width,uint32_t height) {
+    if(!bgra||width<16||height<16)return false;
+    unsigned occupied=0,total=0,left=0,right=0,rows=0,firstRow=height,lastRow=0;
+    // The verified pause page keeps its navigation row in the upper central
+    // band. The native idle logo is elsewhere and cannot replace these pixels.
+    for(unsigned y=0;y<height/7;y+=4) {
+      unsigned rowOccupied=0;
+      for(unsigned x=width/6;x<width*5/6;x+=4) {
+        ++total;const auto* pixel=bgra+(size_t(y)*width+x)*4;
+        if(pixel[3]>220&&(std::max)({pixel[0],pixel[1],pixel[2]})>160) {
+            ++occupied;++rowOccupied;
+            if(x<width/3)++left;
+            if(x>width*2/3)++right;
+        }
+      }
+      if(rowOccupied>=3) {++rows;firstRow=(std::min)(firstRow,y);lastRow=y;}
+    }
+    // The retail idle animation slides the row offscreen. Horizontal border
+    // fragments remain bright across its full width; require both text rows
+    // before replacing the last complete pause image and its crop.
+    return occupied>total/50&&left>2&&right>2&&rows>height/70&&
+        lastRow>=firstRow&&lastRow-firstRow>height/12;
+}
+// Status is hidden during ordinary play. Raising the left forearm towards
+// the eyes reveals it; hysteresis prevents small tracking changes flickering.
+class LeftArmHudVisibility {
+    bool visible_=false;
+    uint64_t candidateSince_=0;
+public:
+    void reset() {visible_=false;candidateSince_=0;}
+    bool update(const XrPosef& head,const UiMounts& mounts,uint64_t now) {
+        if(!(mounts.validMask&(1u<<LeftForearm))) {visible_=false;candidateSince_=0;return false;}
+        const auto& arm=mounts.poses[LeftForearm];
+        const float dx=head.position.x-arm.position.x,dy=head.position.y-arm.position.y,dz=head.position.z-arm.position.z;
+        const float distance=std::sqrt(dx*dx+dy*dy+dz*dz);
+        const auto& q=arm.orientation;
+        const XrVector3f normal{2*(q.x*q.z+q.w*q.y),2*(q.y*q.z-q.w*q.x),1-2*(q.x*q.x+q.y*q.y)};
+        const float facing=distance>.001f?(normal.x*dx+normal.y*dy+normal.z*dz)/distance:0;
+        const bool candidate=distance>.20f&&distance<(visible_?.85f:.65f)&&
+            dy<(visible_?.40f:.28f)&&facing>(visible_?.45f:.70f);
+        if(!candidate){visible_=false;candidateSince_=0;return false;}
+        if(!candidateSince_||now<candidateSince_)candidateSince_=now;
+        if(now-candidateSince_>=150)visible_=true;
+        return visible_;
+    }
+};
 struct AttachedUiPanel {
     UiMount mount = AbovePalm;
     XrVector4f uv{0,0,1,1};
@@ -30,9 +76,11 @@ inline std::vector<AttachedUiPanel> layoutAttachedUi(const uint8_t* bgra,
     uint32_t width,uint32_t height,uint32_t flags) {
     std::vector<AttachedUiPanel> output;
     if(!bgra||!width||!height) return output;
-    const auto append=[&](UiMount mount,unsigned left,unsigned right,float meters) {
-        unsigned x0=right,y0=height,x1=left,y1=0;
-        for(unsigned y=0;y<height;++y) for(unsigned x=left;x<right;++x)
+    const auto append=[&](UiMount mount,unsigned left,unsigned right,float meters,
+                          unsigned top=0,unsigned bottom=0) {
+        if(!bottom)bottom=height;
+        unsigned x0=right,y0=bottom,x1=left,y1=top;
+        for(unsigned y=top;y<bottom;++y) for(unsigned x=left;x<right;++x)
             if(bgra[(size_t(y)*width+x)*4+3]>12) {
                 x0=(std::min)(x0,x);x1=(std::max)(x1,x+1);
                 y0=(std::min)(y0,y);y1=(std::max)(y1,y+1);
@@ -40,8 +88,8 @@ inline std::vector<AttachedUiPanel> layoutAttachedUi(const uint8_t* bgra,
         if(x0>=x1||y0>=y1) return;
         // Quantized margins avoid tiny glyph/antialiasing changes resizing a
         // screen. Solo interaction uses this same crop to map touches back.
-        x0=(std::max)(left,(x0/32)*32);y0=(y0/32)*32;
-        x1=(std::min)(right,((x1+31)/32)*32);y1=(std::min)(height,((y1+31)/32)*32);
+        x0=(std::max)(left,(x0/32)*32);y0=(std::max)(top,(y0/32)*32);
+        x1=(std::min)(right,((x1+31)/32)*32);y1=(std::min)(bottom,((y1+31)/32)*32);
         AttachedUiPanel panel;
         panel.mount=mount;panel.width=meters;
         panel.height=meters*float(y1-y0)/float(x1-x0);
@@ -75,21 +123,49 @@ inline std::vector<AttachedUiPanel> layoutAttachedUi(const uint8_t* bgra,
             for(unsigned x=width/4;x<width*3/4;x+=4)
                 if(bgra[(size_t(y)*width+x)*4+3]>32) ++center;
         // Native pause/tutorial cards occupy the central display. Sparse
-        // gameplay HUDs are split into forearm stats and palm notifications.
+        // gameplay information stays on the left arm and left palm.
         const bool popup=center>width*height/16/512;
         if(popup) {
-            append(AbovePalm,0,width,.70f);
+            // Native pause combines its controls and distant objectives in
+            // one desktop canvas. Empty space between them must not shrink
+            // the controls to wristwatch size. Keep every occupied band,
+            // joining nearby lines and splitting only large transparent gaps.
+            std::vector<std::array<unsigned,2>> bands;
+            unsigned first=height,last=0;
+            for(unsigned y=0;y<height;++y) {
+                bool occupied=false;
+                for(unsigned x=0;x<width&&!occupied;++x)
+                    occupied=bgra[(size_t(y)*width+x)*4+3]>12;
+                if(!occupied)continue;
+                if(first!=height&&y-last>height/5) {
+                    bands.push_back({first,last+1});first=height;
+                }
+                if(first==height)first=y;
+                last=y;
+            }
+            if(first!=height)bands.push_back({first,last+1});
+            for(size_t i=0;i<bands.size();++i) {
+                const unsigned top=i?((bands[i-1][1]+bands[i][0])/2):0;
+                const unsigned bottom=i+1<bands.size()?((bands[i][1]+bands[i+1][0])/2):height;
+                append(AbovePalm,0,width,i?.48f:.70f,top,bottom);
+            }
             // A complete native menu is wider than a wrist status display.
             // Give it room above the left palm: screen-right shifts inward,
             // and negative screen-normal moves it farther from the viewer.
             // The offset follows the exact rendered mount in each eye; it is
             // neither fitted independently per eye nor locked to the head.
-            if(!output.empty())output.back().localOffset={.20f,0,-.30f};
+            float centerY=0;
+            for(size_t i=0;i<output.size();++i) {
+                if(i)centerY-=(output[i-1].height+output[i].height)*.5f+.035f;
+                output[i].localOffset={.20f,centerY,-.30f};
+            }
         }
         else {
-            append(LeftForearm,0,width/4,.30f);
+            append(LeftForearm,0,width/4,.26f);
             append(AbovePalm,width/4,width*3/4,.60f);
-            append(RightForearm,width*3/4,width,.30f);
+            const auto prior=output.size();
+            append(LeftForearm,width*3/4,width,.26f);
+            if(output.size()!=prior)output.back().localOffset={0,-.18f,0};
         }
     }
     return output;

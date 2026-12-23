@@ -24,6 +24,7 @@ constexpr uint64_t SlotBytes = EyeCount * EyeBytes;
 
 enum Flags : uint32_t {
     Running = 1u << 0u,
+    GpuD3D11NtHandles = 1u << 1u,
     Stereo = 1u << 2u,
     EyesDistinct = 1u << 3u,
     SameSimulationTick = 1u << 4u,

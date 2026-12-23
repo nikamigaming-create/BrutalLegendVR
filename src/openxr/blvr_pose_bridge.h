@@ -10,6 +10,7 @@ namespace BLVR {
 namespace BlvrPoseInputBridge {
 
 constexpr char MappingName[] = "Local\\BLVR_XR_PoseBridge_v1";
+constexpr char PoseReadyEventName[] = "Local\\BLVR_XR_PoseReady_v1";
 constexpr uint32_t Magic = 0x50525847u;
 constexpr uint32_t Version = 1u;
 

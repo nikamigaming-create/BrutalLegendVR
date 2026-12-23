@@ -41,8 +41,9 @@ class SettingsTest(unittest.TestCase):
             for text in ('null','[]','bad json'):
                 (root/'settings.json').write_text(text)
                 self.assertEqual(settings.load(root),settings.DEFAULTS)
-            (root/'settings.json').write_text(json.dumps({'game_dir':'owned game','custom':'preserved','render_resolution':999999,'edge_aa':'false'}))
+            (root/'settings.json').write_text(json.dumps({'game_dir':'owned game','custom':'preserved','render_resolution':999999,'edge_aa':'false','guitar_volume':100}))
             loaded=settings.load(root)
+            self.assertNotIn('guitar_volume',loaded)
             self.assertEqual(loaded['render_resolution'],1536)
             saved=settings.save(root,{**loaded,'guitar_height_cm':60,'frame_limit_fps':120})
             self.assertEqual(saved['game_dir'],'owned game');self.assertEqual(saved['custom'],'preserved')
@@ -52,12 +53,12 @@ class SettingsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);settings.save(root,settings.DEFAULTS)
             before=(root/'settings.json').read_bytes()
-            for key,value in [('frame_limit_fps',0),('guitar_volume',101),('render_resolution','1536.0'),('edge_aa','false')]:
+            for key,value in [('frame_limit_fps',0),('guitar_distance_cm',101),('render_resolution','1536.0'),('edge_aa','false')]:
                 with self.subTest(key=key),self.assertRaises(ValueError):
                     settings.save(root,{key:value})
                 self.assertEqual((root/'settings.json').read_bytes(),before)
             with patch.object(settings.os,'replace',side_effect=PermissionError('File is locked')):
-                with self.assertRaises(PermissionError):settings.save(root,{'guitar_volume':40})
+                with self.assertRaises(PermissionError):settings.save(root,{'guitar_distance_cm':40})
             self.assertEqual((root/'settings.json').read_bytes(),before)
             self.assertEqual(list(root.glob('settings.*.tmp')),[])
 

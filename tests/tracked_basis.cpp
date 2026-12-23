@@ -1,9 +1,11 @@
 #include "../src/camera/tracked_basis.h"
 #include "../src/camera/headset_visibility.h"
+#include "../src/camera/headset_collection.h"
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <cstring>
+#include <array>
 static void Check(bool value,const char* name) { if(!value){printf("FAIL: %s\n",name);std::exit(1);} }
 static bool Near(float a,float b) {return std::fabs(a-b)<0.0001f;}
 static void CheckCullDepth() {
@@ -65,7 +67,34 @@ static void CheckCullDepth() {
     float malformedFov[2][4];std::memcpy(malformedFov,fov,sizeof(fov));malformedFov[1][0]=malformedFov[1][1];
     Check(!BLVR::HeadsetCullProjection(source,head,headP,eyeQ,eyeP,malformedFov,cull),"collapsed right-eye FOV rejected");
 }
+static void CheckCollectionCamera() {
+    const float eye[3]={-2333.49f,77.99f,2635.39f};
+    const float projection[16]={1.1f,0,0,0,0,1.3f,0,0,.17f,-.08f,-1.00000488f,-1,0,0,-.020000098f,0};
+    for(const auto& q: {std::array<float,4>{0,0,0,1},std::array<float,4>{.2f,.7f,.1f,.65f},std::array<float,4>{0,1,0,0}}) {
+        float r[3],u[3],f[3];Check(BLVR::TrackedEyeBasis(q.data(),.993f,-.119f,r,u,f),"collection head basis");
+        float rotation[16]={r[0],r[1],r[2],0,u[0],u[1],u[2],0,-f[0],-f[1],-f[2],0,0,0,0,1};
+        BLVR::CollectionCameraMatrices c{};
+        Check(BLVR::BuildCollectionCamera(eye,rotation,projection,c),"coherent collection pose built");
+        float identity[16];BLVR::CollectionMultiply(c.world,c.view,identity);
+        for(int k=0;k<16;++k)Check(std::fabs(identity[k]-(k%5==0?1.f:0.f))<.001f,"world and view remain inverses at map coordinates");
+        for(float distance:{.1f,5.f,70.f,1000.f}) {
+            double world[4]={eye[0]+double(f[0])*distance,eye[1]+double(f[1])*distance,eye[2]+double(f[2])*distance,1};
+            double relative[4]={double(f[0])*distance,double(f[1])*distance,double(f[2])*distance,1};
+            for(int component=0;component<4;++component) {
+                double a=0,b=0;for(int k=0;k<4;++k){a+=world[k]*c.viewProjection[k*4+component];b+=relative[k]*c.relativeViewProjection[k*4+component];}
+                Check(std::fabs(a-b)<.002,"terrain full-world and relative positions project identically");
+            }
+        }
+        auto preserved=c;float malformed[3]={eye[0],std::numeric_limits<float>::quiet_NaN(),eye[2]};
+        Check(!BLVR::BuildCollectionCamera(malformed,rotation,projection,c)&&!std::memcmp(&c,&preserved,sizeof(c)),"invalid collection pose cannot publish partial camera");
+        float wrongWorld[16];std::memcpy(wrongWorld,rotation,sizeof(wrongWorld));for(int k=0;k<3;++k)wrongWorld[12+k]=eye[k]-8*f[k];
+        float wrongView[16];BLVR::InvertCameraMatrix(wrongWorld,wrongView);
+        double depth=0;for(int k=0;k<3;++k)depth+=double(eye[k])*wrongView[k*4+2];depth+=wrongView[14];
+        Check(std::fabs(depth)>7.9,"negative fixture detects retained chase origin");
+    }
+}
 int main() {
+    CheckCollectionCamera();
     CheckCullDepth();
     float r[3],u[3],f[3];
     const float identity[4]={0,0,0,1};
@@ -101,5 +130,15 @@ int main() {
     eyeQ[1][1]=-eyeQ[0][1];eyeQ[1][3]=eyeQ[0][3];
     float cantedX=0,cantedY=0;
     Check(BLVR::HeadsetCullTangents(identity,headP,eyeQ,eyeP,fovs,cantedX,cantedY)&&cantedX>tx,"canted eye orientation widens visibility");
+    float cinematic[16]={1.1f,0,0,0, 0,1.3f,0,0, .17f,-.08f,-100.f/99.5f,-1, 0,0,-50.f/99.5f,0};
+    Check(BLVR::FirstPersonNearProjection(cinematic,.02f),"cinematic near plane accepts VR depth");
+    auto depthAt=[&](float distance){return (-distance*cinematic[10]+cinematic[14])/distance;};
+    Check(Near(depthAt(.02f),0)&&Near(depthAt(100.f),1),"VR near and native far map to D3D depth endpoints");
+    Check(depthAt(.3f)>0&&depthAt(.3f)<1,"tracked palm survives cinematic near clipping");
+    Check(Near(cinematic[8],.17f)&&Near(cinematic[9],-.08f),"near correction preserves asymmetric frustum");
+    cinematic[10]=-1;cinematic[14]=-.5f;
+    Check(BLVR::FirstPersonNearProjection(cinematic,.02f)&&cinematic[10]==-1&&Near(cinematic[14],-.02f),"infinite far retained");
+    float retained[16];std::memcpy(retained,cinematic,sizeof(retained));
+    Check(!BLVR::FirstPersonNearProjection(cinematic,-1)&&!std::memcmp(retained,cinematic,sizeof(retained)),"invalid near is atomic rejection");
     puts("PASS: headset pitch/yaw/roll, binocular cull depth and cant, malformed-pose rejection, asymmetric projection inverse");
 }

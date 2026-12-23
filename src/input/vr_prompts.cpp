@@ -198,4 +198,8 @@ void VrPrompts_Publish(uint64_t epoch) {
     strncpy_s(shared->title,title.c_str(),_TRUNCATE);strncpy_s(shared->body,body.c_str(),_TRUNCATE);
     MemoryBarrier();InterlockedIncrement(&shared->sequence);
 }
+bool VrPrompts_IsTutorialActive() {
+    std::lock_guard<std::mutex> lock(promptMutex);
+    return ActiveCard()&&!title.empty()&&!body.empty();
+}
 }

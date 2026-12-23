@@ -10,6 +10,7 @@ void CameraHook_Shutdown();
 void CameraHook_OnPresent();
 bool CameraHook_IsActive();
 bool CameraHook_IsCinematic();
+bool CameraHook_CanPaceRenderQueue();
 bool CameraHook_IsStereoRender();
 bool CameraHook_GetViewMatrix(float outMatrix[16]);
 bool CameraHook_GetWorldMatrix(float outMatrix[16]);
@@ -20,6 +21,10 @@ void CameraHook_SetNativeBodyHeadFromSceneOffset(float x, float y, float z);
 uint32_t CameraHook_GetUpdateCount();
 uint32_t CameraHook_GetGameplayRenderCount();
 uint64_t CameraHook_GetStereoSourceFrame();
+unsigned CameraHook_GetRenderedActivity();
+// Native frontend/loading work can Present from a second thread. It must not
+// advance the active world's XR transaction or contend for its pacing timer.
+bool CameraHook_IsAuxiliaryPresent();
 void CameraHook_ResetProfiler();
 unsigned CameraHook_GetSoloNextNote();
 

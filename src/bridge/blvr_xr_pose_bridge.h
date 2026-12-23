@@ -8,6 +8,7 @@
 namespace blvr_xr_bridge
 {
 constexpr wchar_t PoseMappingName[] = L"Local\\BLVR_XR_PoseBridge_v1";
+constexpr wchar_t PoseReadyEventName[] = L"Local\\BLVR_XR_PoseReady_v1";
 constexpr wchar_t PoseProducerMutexName[] =
     L"Local\\BLVR_XR_PoseBridgeProducer_v1";
 constexpr uint32_t PoseMagic = 0x50525847u; // "GXRP" in little-endian memory.

@@ -30,6 +30,7 @@ class GpuProfiler {
     unsigned cursor=0;
     FILE* file=nullptr;
     unsigned rows=0;
+    bool budgetExhausted=false;
     const char* role;
     void write(uint64_t frame,unsigned stage,double milliseconds) {
         if(!file) {
@@ -40,6 +41,9 @@ class GpuProfiler {
             if(file) { std::setvbuf(file,nullptr,_IOFBF,32768); std::fprintf(file,"frame,stage,gpu_elapsed_ms\n"); }
         }
         if(file) {
+            if(_ftelli64(file)>=32ll*1024*1024-4096) {
+                std::fflush(file);budgetExhausted=true;return;
+            }
             std::fprintf(file,"%llu,%u,%.4f\n",static_cast<unsigned long long>(frame),stage,milliseconds);
             if(++rows%60==0)std::fflush(file);
         }
@@ -49,7 +53,7 @@ public:
     ~GpuProfiler() { if(file)std::fclose(file); }
     void reset() { for(auto& slot:slots)slot=Slot{}; cursor=0; }
     int begin(Device* device,Context* context,uint64_t frame,unsigned stage) {
-        if(!recorder().enabled)return -1;
+        if(!recorder().enabled||budgetExhausted)return -1;
         for(auto& slot:slots)if(slot.pending) {
             UINT64 first=0,last=0,frequency=0;
             bool ready=false,valid=false;

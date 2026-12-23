@@ -65,6 +65,10 @@ target_link_libraries(blvr_xr_host PRIVATE
 
 get_filename_component(REPOSITORY_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
 set(HOST_OUTPUT_DIR "${REPOSITORY_ROOT}/tools")
+add_executable(blvr_physical_feedback_test ../../tests/physical_feedback.cpp)
+target_compile_definitions(blvr_physical_feedback_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(blvr_physical_feedback_test PRIVATE /W4 /WX /permissive- /EHsc)
+target_link_libraries(blvr_physical_feedback_test PRIVATE winmm)
 add_executable(blvr_audio_record audio_record.cpp)
 target_compile_definitions(blvr_audio_record PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(blvr_audio_record PRIVATE ole32 uuid)

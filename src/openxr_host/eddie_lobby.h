@@ -29,10 +29,11 @@ public:
     unsigned physicalAction() const; // leased native action pulse
     bool fretting() const;
     unsigned fretNote() const; // 1/2/3 native note, latched through a stroke
-    unsigned jamNote() const; // one-frame MIDI note event; zero when idle
+    unsigned shoulderCue(unsigned hand) const;
+    float strokeStrength() const;
     unsigned placementEvent() const; // 1 saved, 2 failed; zero when no placement commit
     bool exportRig(blvr_xr_bridge::RigFrame&) const;
-    bool exportUiMounts(UiMounts&) const;
+    bool exportUiMounts(UiMounts&, bool openingRoom = false) const;
     bool readRenderedUi(uint64_t epoch,uint64_t sourceFrame,uint64_t poseFrame,
         int64_t displayTime,const blvr_xr_bridge::Pose& head,UiMounts&,bool& driving) const;
     void render(ID3D11RenderTargetView*, uint32_t width, uint32_t height,

@@ -1,5 +1,7 @@
 #include <windows.h>
+#include "../camera/first_person_geometry.h"
 #include "../diagnostics/frame_profiler.h"
+#include "../diagnostics/xr_render_wait.h"
 #include "../bridge/render_quality.h"
 #include <d3d9.h>
 #include "../diagnostics/log.h"
@@ -492,12 +494,17 @@ static bool g_RecordDelayConfigured = false;
 static bool g_RecordDelayArmed = false;
 static uint32_t g_RecordDelayPresents = 0;
 static uint32_t g_RecordEligiblePresent = 0;
-static bool g_PresentPacingConfigured = false;
-static double g_PresentPacingFps = 0.0;
-static LARGE_INTEGER g_PresentPacingFrequency{};
-static LONGLONG g_LastPacedPresentTick = 0;
+static thread_local bool g_PresentPacingConfigured = false;
+static thread_local double g_PresentPacingFps = 0.0;
+static thread_local LARGE_INTEGER g_PresentPacingFrequency{};
+static thread_local LONGLONG g_LastPacedPresentTick = 0;
 
 static void PaceD3D9Present() {
+    struct PacingTimer {
+        HANDLE handle=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
+        ~PacingTimer(){if(handle)CloseHandle(handle);}
+    };
+    static thread_local PacingTimer timer;
     if (!g_PresentPacingConfigured) {
         g_PresentPacingConfigured = true;
         char fpsEnv[32] = {};
@@ -530,8 +537,14 @@ static void PaceD3D9Present() {
 
     while (now.QuadPart < deadline) {
         const LONGLONG remaining = deadline - now.QuadPart;
-        if (remaining > g_PresentPacingFrequency.QuadPart / 500) {
-            Sleep(1);
+        if (timer.handle && remaining > g_PresentPacingFrequency.QuadPart / 1000) {
+            // Sleep(1) can round to a 15.6 ms scheduler tick, already longer
+            // than the entire 90 Hz budget. Use a process-owned precise timer
+            // and leave the last half millisecond for the deadline check.
+            LARGE_INTEGER due{};
+            due.QuadPart=-(remaining*10000000/g_PresentPacingFrequency.QuadPart-5000);
+            if(SetWaitableTimer(timer.handle,&due,0,nullptr,nullptr,FALSE))WaitForSingleObject(timer.handle,100);
+            else SwitchToThread();
         } else {
             SwitchToThread();
         }
@@ -773,6 +786,9 @@ static HRESULT WINAPI Hook_DrawIndexedPrimitive(
         }
     }
     InterlockedIncrement(&g_D3D9DrawCallCount);
+    HRESULT geometryResult=D3D_OK;
+    if(BLVR::FirstPersonGeometry_Draw(thisPtr,primitiveType,baseVertexIndex,minVertexIndex,
+        numVertices,startIndex,primCount,g_Original_DrawIndexedPrimitive,geometryResult))return geometryResult;
     return g_Original_DrawIndexedPrimitive(
         thisPtr, primitiveType, baseVertexIndex, minVertexIndex,
         numVertices, startIndex, primCount);
@@ -2563,8 +2579,17 @@ static HRESULT WINAPI Hook_Present(
     HWND hDestWindowOverride,
     const RGNDATA* pDirtyRegion
 ) {
+    // Retail's frontend movie thread also presents this device while gameplay
+    // is live. It owns no stereo pixels. Let its native Present finish without
+    // pacing, recapturing, or changing the world thread's latched XR pose.
+    if(BLVR::CameraHook_IsAuxiliaryPresent())
+        return g_Original_Present(thisPtr,pSourceRect,pDestRect,hDestWindowOverride,pDirtyRegion);
     blvr_perf::Scope hookCost(blvr_perf::PresentHook);
-    { blvr_perf::Scope paceCost(blvr_perf::Pacing); PaceD3D9Present(); }
+    const bool hostPaced=BLVR::xr_render_wait::hostPacedFrame&&BLVR::CameraHook_CanPaceRenderQueue();
+    BLVR::xr_render_wait::hostPacedFrame=false;
+    if(hostPaced)g_LastPacedPresentTick=0;
+    else { blvr_perf::Scope paceCost(blvr_perf::Pacing); PaceD3D9Present(); }
+    BLVR::xr_render_wait::pacedWorldAt=(hostPaced||g_PresentPacingFps>0)&&BLVR::CameraHook_CanPaceRenderQueue()?GetTickCount64():0;
     const LONG presentDepth = InterlockedIncrement(&g_PresentDepth);
     g_PresentCount++;
     g_GameplayFocusLock = BLVR::CameraHook_IsActive();
@@ -2785,8 +2810,11 @@ static HRESULT WINAPI Hook_Present(
     hookCost.stop();
     static uint32_t lastPerfDraws=0;
     const uint32_t perfDraws=BLVR_GetD3D9DrawCallCount();
+    const auto perfStamp=blvr_perf::recorder().enabled?BLVR::VideoCapture_GetPublishedFrameStamp():BLVR::PublishedFrameStamp{};
     blvr_perf::recorder().finish("game",g_PresentCount,BLVR::CameraHook_GetStereoSourceFrame(),
-        cinema?2u:BLVR::CameraHook_IsActive()?1u:0u,perfDraws-lastPerfDraws);
+        cinema?2u:BLVR::CameraHook_IsActive()?1u:0u,perfDraws-lastPerfDraws,
+        cinema?blvr_perf::UnknownActivity:BLVR::CameraHook_GetRenderedActivity(),
+        perfStamp.sourceFrame,perfStamp.transaction,perfStamp.epoch);
     lastPerfDraws=perfDraws;
 
     return presentResult;
@@ -2799,6 +2827,7 @@ static HRESULT WINAPI Hook_Reset(
     BLVR::Log("D3D9 Reset called");
     BLVR::CameraHook_ResetProfiler();
     BLVR::VideoCapture_OnDeviceReset();
+    BLVR::FirstPersonGeometry_Reset();
     char xrBridge[8]{};
     GetEnvironmentVariableA("BLVR_XR_BRIDGE",xrBridge,sizeof(xrBridge));
     if(pPresentationParameters && (xrBridge[0]=='1'||_stricmp(xrBridge,"true")==0)) {

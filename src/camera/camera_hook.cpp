@@ -1,14 +1,21 @@
 #include "camera_hook.h"
 #include "../diagnostics/frame_profiler.h"
+#include "../diagnostics/native_wait_profiler.h"
+#include "../diagnostics/native_raycast.h"
+#include "../diagnostics/visibility_probe.h"
 #define BLVR_PERF_D3D9
 #include "../diagnostics/gpu_profiler.h"
 #include "tracked_basis.h"
 #include "headset_visibility.h"
+#include "headset_collection.h"
 #include "vr_navigation.h"
 #include "shadow_transform.h"
 #include "terrain_projection.h"
 #include "camera_relative_effects.h"
+#include "first_person_geometry.h"
 #include "player_view_rig.h"
+#include "world_presentation_owner.h"
+#include "completed_world_tail.h"
 #include "native_build_ui.h"
 #include "../input/control_bindings.h"
 #include "../bridge/eddie_dimensions.h"
@@ -23,6 +30,7 @@
 #include <windows.h>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <intrin.h>
 
@@ -85,6 +93,10 @@ static void* g_RenderWorldEffects = nullptr;
 using NativeFlashRender = bool(__thiscall*)(void*, void*);
 static NativeFlashRender g_OriginalFlashRender = nullptr;
 static void* g_TargetFlashRender = nullptr;
+using NativeFlashFinish = void(__stdcall*)(void*);
+static NativeFlashFinish g_OriginalFlashFinish = nullptr;
+static void* g_TargetFlashFinish = nullptr;
+static thread_local bool g_CaptureFlashTarget = false;
 using NativeSoloHudUpdate = void(__stdcall*)(void*, void*);
 static NativeSoloHudUpdate g_OriginalSoloHudUpdate = nullptr;
 static void* g_TargetSoloHudUpdate = nullptr;
@@ -102,6 +114,13 @@ static thread_local int g_StereoEyeIndex = -1;
 static void* g_LastSceneCamera = nullptr;
 static void* g_LastSceneContext = nullptr;
 static uint64_t g_StereoSourceFrame = 0;
+static thread_local CompletedWorldTail g_CompletedWorldTail;
+static void* g_OriginalWorldTail=nullptr;
+static void* g_TargetWorldTail=nullptr;
+static void* g_AfterWorldTail=nullptr;
+static WorldPresentationOwner g_WorldPresentationOwner;
+static uint64_t g_ActivitySourceFrame = 0;
+static unsigned g_RenderedActivity = blvr_perf::UnknownActivity;
 static uint32_t g_StereoPairLogCount = 0;
 static thread_local bool g_RenderingStereoCandidate = false;
 bool CameraHook_IsStereoRender() {return g_RenderingStereoCandidate&&g_StereoEyeIndex>=0;}
@@ -263,6 +282,37 @@ static void __cdecl ObserveRenderSceneCandidateExit(void* renderer, void* contex
             drawCountAfter - g_RenderCandidateDrawCountBefore);
     }
     g_RenderCandidateGameplayIndex = 0;
+}
+
+static bool __cdecl ConsumeCompletedWorldTail(void* renderer,void* scene) {
+    const bool skip=g_CompletedWorldTail.consume(reinterpret_cast<uintptr_t>(renderer),
+        reinterpret_cast<uintptr_t>(scene),g_StereoSourceFrame);
+    static unsigned logs=0;
+    if(skip&&logs++<3)Log("Stereo world tail: reused completed lighting/effects/composite source=%llu",g_StereoSourceFrame);
+    const auto probe=blvr_visibility_probe::Read();
+    return skip&&(!probe.active||probe.reuseTail);
+}
+// At this verified caller boundary EDI is the renderer and ESI the scene.
+// Preserve every native register and flags, and keep the remaining native
+// postprocess/UI/scene cleanup. An unmatched or failed pair runs the trampoline.
+extern "C" __declspec(naked) void Hook_CompletedWorldTail() {
+    __asm {
+        pushfd
+        pushad
+        push esi
+        push edi
+        call ConsumeCompletedWorldTail
+        add esp,8
+        test al,al
+        jz nativeTail
+        popad
+        popfd
+        jmp dword ptr [g_AfterWorldTail]
+    nativeTail:
+        popad
+        popfd
+        jmp dword ptr [g_OriginalWorldTail]
+    }
 }
 
 // Preserve the retail custom ABI (renderer in EAX, context on the stack) and
@@ -479,6 +529,25 @@ static void PrepareWorldState(void* renderer, void* scene) {
     }
 }
 
+static void RenderWorldPostProcess(void* renderer,void* scene) {
+    auto* packet=static_cast<uint8_t*>(scene);
+    float* letterbox=nullptr;float saved=0;
+    // Retail postprocess RVA 2dcddd reads this opacity; 2dceee draws the
+    // second black bar. This render-only scope preserves grading/exposure and
+    // native cinematic state while an owned tutorial uses the VR world view.
+    if(VrPrompts_IsTutorialActive()) {
+        __try {
+            auto* post=*reinterpret_cast<uint8_t**>(g_ExecutableBase+0xc0a018);
+            auto* opacity=post?reinterpret_cast<float*>(post+0x1a0):nullptr;
+            if(opacity&&std::isfinite(*opacity)&&*opacity>=0&&*opacity<=1) {
+                letterbox=opacity;saved=*opacity;*opacity=0;
+            }
+        } __except(EXCEPTION_EXECUTE_HANDLER) {letterbox=nullptr;}
+    }
+    __try {g_RenderPostProcess(renderer,scene,packet+0x404,packet+0x344,packet+0x430);}
+    __finally {if(letterbox)*letterbox=saved;}
+}
+
 static void CompleteWorldRender(void* renderer, void* scene) {
     __asm {
         push esi
@@ -505,8 +574,7 @@ static void CompleteWorldRender(void* renderer, void* scene) {
     // composite, not color grading: it CONSUMES scene+0x11f0 once and releases
     // its display list. The retail caller executes it after both eye captures.
     // Replaying that stage per eye left all UI in just the first eye.
-    auto* packet = static_cast<uint8_t*>(scene);
-    g_RenderPostProcess(renderer, scene, packet + 0x404, packet + 0x344, packet + 0x430);
+    RenderWorldPostProcess(renderer,scene);
     __asm {
         push edi
         mov edi, renderer
@@ -543,6 +611,19 @@ static void MatrixMultiply(const float* A, const float* B, float* out) {
     MultiplyCameraMatrices(A, B, out);
 }
 
+static float DiagnosticVisibilityValue(const char* name,float fallback,float minimum,float maximum) {
+    char text[64]{};
+    if(!GetEnvironmentVariableA(name,text,sizeof(text)))return fallback;
+    char* end=nullptr;const float value=std::strtof(text,&end);
+    if(end==text||*end||!std::isfinite(value)||value<minimum||value>maximum)return fallback;
+    Log("Visibility diagnostic: %s=%.5f",name,value);return value;
+}
+static float RenderingNearDistance() {
+    static const float value=DiagnosticVisibilityValue("BLVR_DIAGNOSTIC_NEAR",blvr_rig::NearClipMeters,.02f,.5f);
+    const auto probe=blvr_visibility_probe::Read();
+    return probe.active?probe.nearPlane:value;
+}
+
 static bool ApplyOpenXrEyeProjection(float* matrix, int eyeIndex) {
     if (!matrix || eyeIndex < 0 || eyeIndex > 1) return false;
     EyeView eyeView{};
@@ -560,8 +641,22 @@ static bool ApplyOpenXrEyeProjection(float* matrix, int eyeIndex) {
         return false;
     }
 
-    // The retail projection is a row-major D3D right-handed matrix. Keep its
-    // native near/far depth terms; replace only the asymmetric OpenXR frustum.
+    // A paused tutorial can retain the cinematic camera's 50 cm near plane.
+    // All derived view/projection inverses are rebuilt by the caller below.
+    if(!FirstPersonNearProjection(matrix,RenderingNearDistance()))return false;
+    static bool depthLogged=false;
+    if(!depthLogged&&eyeIndex==0) {
+        IDirect3DSurface9* depth=nullptr;auto* device=BLVR_GetD3D9Device();
+        if(device&&SUCCEEDED(device->GetDepthStencilSurface(&depth))&&depth) {
+            D3DSURFACE_DESC desc{};
+            if(SUCCEEDED(depth->GetDesc(&desc))) {
+                Log("Bound depth before eye setup: format=%u size=%ux%u samples=%u near=%.5f far=%.3f",unsigned(desc.Format),
+                    desc.Width,desc.Height,unsigned(desc.MultiSampleType),RenderingNearDistance(),
+                    matrix[10]==-1.f?0.f:matrix[14]/(matrix[10]+1.f));depthLogged=true;
+            }
+            depth->Release();
+        }
+    }
     matrix[0] = 2.0f / horizontal;
     matrix[5] = 2.0f / vertical;
     matrix[8] = (right + left) / horizontal;
@@ -720,6 +815,30 @@ static void BuildNativeFrustum(void* output,const float* inverse) {
     }
 }
 
+// Terrain collection reads the camera origin and basis as well as its frustum.
+// Keep all render-snapshot carriers in the headset frame. The simulation/chase
+// camera remains untouched, including its native movement and vehicle logic.
+static void ApplyHeadsetCollectionOrigin(void* output) {
+    const auto probe=blvr_visibility_probe::Read();
+    if(probe.active&&!(probe.mode&32))return;
+    FirstPersonCameraState head{};
+    if(!ComputeFirstPersonCamera(head))return;
+    auto* block=static_cast<uint8_t*>(output);
+    CollectionCameraMatrices matrices{};
+    if(!BuildCollectionCamera(head.eye,head.viewToCamWorld,
+        reinterpret_cast<const float*>(block+0xb0),matrices))return;
+    std::memcpy(block,head.eye,12);std::memcpy(block+0xc,head.forward,12);
+    std::memcpy(block+0x18,head.up,12);std::memcpy(block+0x24,head.right,12);
+    std::memcpy(block+0x30,matrices.view,64);std::memcpy(block+0x70,matrices.world,64);
+    std::memcpy(block+0x170,matrices.rotation,64);std::memcpy(block+0x1b0,matrices.inverseRotation,64);
+    std::memcpy(block+0x1f0,matrices.inverseTranslation,64);std::memcpy(block+0x230,matrices.translation,64);
+    std::memcpy(block+0x130,matrices.viewProjection,64);std::memcpy(block+0x270,matrices.relativeViewProjection,64);
+    // Retail's camera-proximity fade hides third-person obstructions. Once the
+    // collection camera is at the eyes it would fade the player's own car/body.
+    // Suppress only that camera rule; authored/scripted mesh alpha is retained.
+    block[0x520]=1;
+}
+
 static void ApplyHeadsetVisibility(void* output) {
     __try {
         FirstPersonCameraState head{};Pose6DoF headPose{};EyeView eyes[2]{};
@@ -735,15 +854,17 @@ static void ApplyHeadsetVisibility(void* output) {
         float projection[16],inverseProjection[16],world[16],view[16],viewProjection[16],inverseViewProjection[16];
         if(!HeadsetCullProjection(reinterpret_cast<const float*>(block+0xb0),headPose.quat,
                                   headPose.pos,qs,ps,fovs,projection))return;
+        const auto probe=blvr_visibility_probe::Read();
+        if(probe.active){projection[0]/=probe.cullWidth;projection[5]/=probe.cullWidth;}
         tx=1/projection[0];ty=1/projection[5];
         std::memcpy(world,head.viewToCamWorld,sizeof(world));
         for(int k=0;k<3;++k)world[12+k]=head.eye[k]-HeadsetCullSetbackMeters*head.forward[k];
         if(!InvertCameraMatrix(projection,inverseProjection)||!InvertCameraMatrix(world,view))return;
         MatrixMultiply(view,projection,viewProjection);
         if(!InvertCameraMatrix(viewProjection,inverseViewProjection))return;
-        // Native camera-distance fading must retain the chase position. Only
-        // visibility volumes change; world/shadow matrices remain mutually
-        // consistent until the existing per-eye render override.
+        // Widen the collection volumes around the coherent headset snapshot.
+        // Its view/position remain the source for terrain and shadow collection;
+        // rendering later rebases them to each individual eye.
         float clipToNativeView[16];
         MatrixMultiply(inverseViewProjection,reinterpret_cast<const float*>(block+0x30),clipToNativeView);
         BuildNativeFrustum(block+0x2e0,inverseViewProjection);
@@ -767,7 +888,12 @@ static void __stdcall Hook_BuildRenderCamera(void* output,void* camera) {
     // Both main-world camera snapshots are copied here before visibility,
     // shadow collection and render interpolation. Never edit the simulation
     // camera or an auxiliary light camera to obtain the headset bounds.
-    if(camera!=g_ActiveCamera||!g_FirstPersonEnabled||!CameraHook_IsActive()||CameraHook_IsCinematic())return;
+    // A tutorial may pause a native cinematic camera rather than the chase
+    // camera. Its verified main-world collection still needs headset bounds:
+    // otherwise the tracked palms are published but the player mesh was culled
+    // from the cinematic view before either eye can draw it.
+    const bool tutorialWorld=caller==g_ExecutableBase+0x2d3351&&VrPrompts_IsTutorialActive();
+    if((camera!=g_ActiveCamera&&!tutorialWorld)||!g_FirstPersonEnabled||!CameraHook_IsActive()||CameraHook_IsCinematic())return;
     if(caller==g_ExecutableBase+0x2d3351) {
         // This is the main scene packet, after its native config copy and
         // before mesh collection. Retail 0x6f17a5 / 0x6f1946 use these
@@ -778,12 +904,17 @@ static void __stdcall Hook_BuildRenderCamera(void* output,void* camera) {
         auto& detail=*reinterpret_cast<float*>(scene+0x124);
         auto& meshLod=*reinterpret_cast<float*>(scene+0x138);
         if(std::isfinite(detail)&&std::isfinite(meshLod)&&detail>0&&meshLod>0) {
-            detail=std::max(detail,2.0f);
-            meshLod=std::max(meshLod,3.0f);
+            static const float detailScale=DiagnosticVisibilityValue("BLVR_DIAGNOSTIC_DETAIL",2.f,1.f,4.f);
+            static const float lodScale=DiagnosticVisibilityValue("BLVR_DIAGNOSTIC_LOD",3.f,1.f,4.f);
+            detail=std::max(detail,detailScale);
+            meshLod=std::max(meshLod,lodScale);
+            const auto probe=blvr_visibility_probe::Read();
+            if(probe.active){detail=probe.detail;meshLod=probe.lod;}
             static bool logged=false;
             if(!logged) {Log("VR scene detail: culling scale=%.2f mesh LOD scale=%.2f",detail,meshLod);logged=true;}
         }
     }
+    ApplyHeadsetCollectionOrigin(output);
     ApplyHeadsetVisibility(output);
 }
 
@@ -820,6 +951,7 @@ static void __stdcall Hook_SetCameraTransform(
     }
 
     if (isGameplay) {
+        blvr_ray::Poll(exeBase);
         g_GameplayCameraController = reinterpret_cast<const uint8_t*>(pCameraCtrl);
         __try {
             const auto handle = *reinterpret_cast<const uint32_t*>(g_GameplayCameraController + 0x1250);
@@ -965,7 +1097,7 @@ static void __stdcall Hook_SetCameraTransform(
 
         float* camNear = reinterpret_cast<float*>(pCamera + 0x9c);
         if (camNear && g_FirstPersonEnabled && isGameplay && !CameraHook_IsCinematic()) {
-            *camNear = 0.10f;
+            *camNear = RenderingNearDistance();
         }
     }
 
@@ -1246,6 +1378,10 @@ static void __stdcall Hook_InterpolateScene(void* output,void* previous,void* ne
 }
 
 bool CameraHook_IsCinematic() {
+    // Retail holds its cinematic flag while an owned tutorial waits for
+    // dismissal. Keep that native pause, but render the tracked world and
+    // left-arm instruction card instead of converting it to a movie screen.
+    if(VrPrompts_IsTutorialActive())return false;
     __try {
         return reinterpret_cast<bool(__cdecl*)()>(g_ExecutableBase+0x191260)();
     } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
@@ -1486,6 +1622,7 @@ static void __stdcall Hook_SetupSceneCamera(void* pSceneCamera, void* pContext) 
 }
 
 static uint32_t __cdecl RenderSceneCandidateDispatch(void* renderer, void* context) {
+    g_CompletedWorldTail.clear();
     auto callOriginal = [&]() -> uint32_t {
         return g_OriginalRenderSceneCandidate
             ? CallOriginalRenderSceneCandidate(renderer, context) : 0u;
@@ -1501,9 +1638,9 @@ static uint32_t __cdecl RenderSceneCandidateDispatch(void* renderer, void* conte
     // Read the host's latest complete pose once, immediately before both eye
     // renders and the tracked rig. Reusing the previous Present's pose added
     // a whole game frame of positional lag (rotation timewarp cannot fix it).
+    {blvr_perf::Scope paceCost(blvr_perf::Pacing);XrHost::Get().LatchRenderTracking();}
     blvr_perf::Scope stereoCost(blvr_perf::Stereo);
     blvr_perf::Scope rigCost(blvr_perf::Rig);
-    XrHost::Get().LatchRenderTracking();
     EyeView eyeViews[2]{};
     uint64_t poseSequence = 0;
     int64_t predictedDisplayTime = 0;
@@ -1594,6 +1731,12 @@ static uint32_t __cdecl RenderSceneCandidateDispatch(void* renderer, void* conte
     if (leftCaptured && rightCaptured && leftIndexedDraws > 0 && rightIndexedDraws > 0) {
         if (VideoCapture_PublishStereoPair(
                 sourceFrameId, poseSequence, predictedDisplayTime)) {
+            g_ActivitySourceFrame=sourceFrameId;
+            if(g_TargetWorldTail)g_CompletedWorldTail.published(reinterpret_cast<uintptr_t>(renderer),
+                reinterpret_cast<uintptr_t>(context),sourceFrameId);
+            PlayerViewRig_PublishEffectPose(sourceFrameId);
+            g_WorldPresentationOwner.published(GetCurrentThreadId(),GetTickCount64());
+            g_RenderedActivity=haveRigView?(mounted?blvr_perf::Driving:blvr_perf::OnFoot):blvr_perf::UnknownActivity;
             ++g_StereoPairLogCount;
             if (g_StereoPairLogCount <= 6u || (g_StereoPairLogCount % 120u) == 0u) {
                 Log("RenderSceneCandidate: accepted same-tick L/R render #%u frame=%llu pose=%llu draws=(%u,%u)",
@@ -1634,26 +1777,84 @@ static void __stdcall Hook_SoloHudUpdate(void* hud, void* player) {
     }
 }
 
+static uint32_t ReadNativePauseUiFlags() {
+    // Same verified retail UI-manager registry used by the read-only gameplay
+    // probe. State 2 is Pause; loading, death and title have distinct states.
+    __try {
+        const auto root=*reinterpret_cast<const uint8_t* const*>(g_ExecutableBase+0xc09cb0);
+        if(!root)return 0;
+        const auto registry=*reinterpret_cast<const uint8_t* const*>(root+0x44);
+        const unsigned mode=*reinterpret_cast<const unsigned*>(root+0x48);
+        if(!registry)return 0;
+        const unsigned index=*reinterpret_cast<const unsigned*>(registry+0x38);
+        const unsigned count=*reinterpret_cast<const unsigned*>(registry+0x20)>>6;
+        const auto entries=*reinterpret_cast<const uint8_t* const* const*>(registry+0x28);
+        if(!entries||index>=count||count>1024)return 0;
+        for(unsigned i=index+1;i>0;--i) {
+            const auto candidate=entries[i-1];if(!candidate)continue;
+            const auto object=*reinterpret_cast<const uint8_t* const*>(candidate+8);if(!object)continue;
+            if(mode==3) {
+                const auto typed=*reinterpret_cast<const uint8_t* const*>(object+0x10);
+                const auto info=typed?*reinterpret_cast<const uint8_t* const*>(typed+8):nullptr;
+                if(!info||*reinterpret_cast<const unsigned*>(info+8)!=5)continue;
+            } else if(*reinterpret_cast<const unsigned*>(object+0x38)<5)continue;
+            const auto manager=*reinterpret_cast<const uint8_t* const*>(candidate+0x14);
+            return manager&&*reinterpret_cast<const unsigned*>(manager+0x8e4)==2
+                ? blvr_ui_bridge::PauseMenu:0u;
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) {}
+    return 0;
+}
+
+static void __stdcall Hook_FlashFinish(void* renderer) {
+    // Capture the display-list target before native state-block restoration.
+    // Reading it after restoration can publish the frontend loading texture.
+    if(g_CaptureFlashTarget) {
+        const uint32_t soloFlags = GetTickCount() - static_cast<DWORD>(g_SoloUiTick) < 500u
+            ? static_cast<uint32_t>(g_SoloUiFlags) : 0u;
+        VideoCapture_CaptureNativeUi(BLVR_GetD3D9Device(),g_StereoSourceFrame,
+            soloFlags|ReadNativeBuildUiFlags()|ReadNativePauseUiFlags());
+    }
+    g_OriginalFlashFinish(renderer);
+}
+
 static bool __fastcall Hook_FlashRender(void* snapshot, void*, void* renderer) {
+    // Only the active scene's UI compositor owns gameplay HUD pixels.
+    // Loading/saving movies use the same Flash renderer through another caller.
+    // A thread check alone does not establish which movie is being rendered.
+    if(!CameraHook_IsActive()||reinterpret_cast<uintptr_t>(_ReturnAddress())!=g_ExecutableBase+0x2fa074)
+        return g_OriginalFlashRender(snapshot,renderer);
     const bool pending = static_cast<uint8_t*>(snapshot)[0x40] == 0;
     IDirect3DDevice9* device = BLVR_GetD3D9Device();
-    // The native desktop composite clears this separate UI target opaque.
-    // Transparent black preserves Flash's coverage for composition over the
-    // stereo world. Do this before the display list, never key colors later.
-    if (pending && device) device->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
+    const bool isolated=pending&&VideoCapture_BeginNativeUi(device);
+    const bool previousCapture=g_CaptureFlashTarget;
+    g_CaptureFlashTarget=isolated;
     const bool rendered = g_OriginalFlashRender(snapshot, renderer);
-    // A nested display list can draw all the UI while the root returns false.
-    // The consumed transition, rather than that return value, identifies it.
-    const uint32_t soloFlags = GetTickCount() - static_cast<DWORD>(g_SoloUiTick) < 500u
-        ? static_cast<uint32_t>(g_SoloUiFlags) : 0u;
-    const uint32_t buildFlags=ReadNativeBuildUiFlags();
-    if (pending) VideoCapture_CaptureNativeUi(device, g_StereoSourceFrame, soloFlags|buildFlags);
+    g_CaptureFlashTarget=previousCapture;
+    if(isolated)VideoCapture_EndNativeUi(device);
     return rendered;
 }
 
 bool CameraHook_Init() {
     uintptr_t exeBase = reinterpret_cast<uintptr_t>(GetModuleHandleA(NULL));
     g_ExecutableBase = exeBase;
+    char tailOption[8]{};GetEnvironmentVariableA("BLVR_REUSE_WORLD_TAIL",tailOption,sizeof(tailOption));
+    if(tailOption[0]=='1') {
+        // Hash the complete 62-byte replay block, which contains only relative
+        // calls and stack/register operands (no relocated absolute addresses).
+        const auto* bytes=reinterpret_cast<const uint8_t*>(exeBase+0x2d667b);
+        uint64_t hash=14695981039346656037ull;
+        for(unsigned i=0;i<62;++i)hash=(hash^bytes[i])*1099511628211ull;
+        if(hash==0x9feaa76bf216fae2ull) {
+            auto* target=reinterpret_cast<void*>(exeBase+0x2d667b);
+            g_AfterWorldTail=reinterpret_cast<void*>(exeBase+0x2d66b9);
+            if(MH_CreateHook(target,reinterpret_cast<void*>(&Hook_CompletedWorldTail),&g_OriginalWorldTail)==MH_OK) {
+                if(MH_EnableHook(target)==MH_OK)g_TargetWorldTail=target;
+                else MH_RemoveHook(target);
+            }
+        }
+        Log("Stereo world tail: verified replay suppression %s",g_TargetWorldTail?"enabled":"unavailable");
+    }
     g_NativeBuildUiSupported=NativeBuildUiLayoutSupported(exeBase);
     g_NativeBuildStageSelectionSupported=g_NativeBuildUiSupported&&NativeBuildStageSelectionLayoutSupported(exeBase);
     Log("CameraHook: native build UI layout %s",g_NativeBuildUiSupported?"verified":"unsupported; skipped");
@@ -1664,6 +1865,7 @@ bool CameraHook_Init() {
     g_RenderWorldEffects = reinterpret_cast<void*>(exeBase + 0x2f6ce0);
     g_RenderPostProcess = reinterpret_cast<NativePostProcess>(exeBase + 0x2dc9d0);
     g_TargetFlashRender = reinterpret_cast<void*>(exeBase + 0x73400);
+    g_TargetFlashFinish = reinterpret_cast<void*>(exeBase + 0x75bd0);
     g_TargetSoloHudUpdate = reinterpret_cast<void*>(exeBase + 0x3a5740);
     g_RenderCommonState = reinterpret_cast<void*>(exeBase + 0x2f31c0);
     g_TargetSetCameraTransform = reinterpret_cast<void*>(exeBase + RVA_SET_CAMERA_TRANSFORM);
@@ -1727,6 +1929,8 @@ bool CameraHook_Init() {
     RetailInputBridgeSetGameplayMapper(&MapVrGameplayInput);
     TerrainProjection_Init();
     CameraRelativeEffects_Init();
+    FirstPersonGeometry_Init();
+    native_wait_profile::Initialize();
     Log("CameraHook: native simulation camera preserved; independent XR heading, HMD-relative movement, 45-degree snap turn");
 
     char scenePositionEnv[16] = {0};
@@ -1804,8 +2008,17 @@ bool CameraHook_Init() {
     }
 
     static const uint8_t flashPrologue[] = {0x55,0x8b,0xec,0x56,0x8b,0xf1,0x80,0x7e,0x40,0x00};
+    uint8_t finishPrologue[] = {0x55,0x8b,0xec,0xa1,0,0,0,0};
+    const uint32_t flashState=static_cast<uint32_t>(exeBase+0xc09ca8);
+    std::memcpy(finishPrologue+4,&flashState,sizeof(flashState));
+    MH_STATUS finishStatus=MH_ERROR_UNSUPPORTED_FUNCTION;
+    if(memcmp(g_TargetFlashFinish,finishPrologue,sizeof(finishPrologue))==0) {
+        finishStatus=MH_CreateHook(g_TargetFlashFinish,reinterpret_cast<void*>(&Hook_FlashFinish),
+            reinterpret_cast<void**>(&g_OriginalFlashFinish));
+        if(finishStatus==MH_OK)finishStatus=MH_EnableHook(g_TargetFlashFinish);
+    }
     MH_STATUS flashStatus = MH_ERROR_UNSUPPORTED_FUNCTION;
-    if (memcmp(g_TargetFlashRender, flashPrologue, sizeof(flashPrologue)) == 0) {
+    if (finishStatus==MH_OK && memcmp(g_TargetFlashRender, flashPrologue, sizeof(flashPrologue)) == 0) {
         flashStatus = MH_CreateHook(g_TargetFlashRender, reinterpret_cast<void*>(&Hook_FlashRender),
             reinterpret_cast<void**>(&g_OriginalFlashRender));
         if (flashStatus == MH_OK) flashStatus = MH_EnableHook(g_TargetFlashRender);
@@ -1825,12 +2038,15 @@ bool CameraHook_Init() {
 }
 
 void CameraHook_Shutdown() {
+    if(g_TargetWorldTail) {MH_DisableHook(g_TargetWorldTail);MH_RemoveHook(g_TargetWorldTail);g_TargetWorldTail=nullptr;}
+    g_CompletedWorldTail.clear();
     TerrainProjection_Shutdown();
     CameraRelativeEffects_Shutdown();
     if(g_TargetBuildRenderCamera)MH_DisableHook(g_TargetBuildRenderCamera);
     if(g_TargetInterpolateScene)MH_DisableHook(g_TargetInterpolateScene);
     if (g_TargetSoloHudUpdate) MH_DisableHook(g_TargetSoloHudUpdate);
     if (g_TargetFlashRender) MH_DisableHook(g_TargetFlashRender);
+    if (g_TargetFlashFinish) MH_DisableHook(g_TargetFlashFinish);
     if (g_TargetSetCameraTransform) {
         MH_DisableHook(g_TargetSetCameraTransform);
     }
@@ -2077,6 +2293,19 @@ uint32_t CameraHook_GetGameplayRenderCount() {
 }
 
 uint64_t CameraHook_GetStereoSourceFrame() { return g_StereoSourceFrame; }
+bool CameraHook_IsAuxiliaryPresent() {
+    return g_WorldPresentationOwner.auxiliary(GetCurrentThreadId(),GetTickCount64(),
+        CameraHook_IsActive(),CameraHook_IsCinematic());
+}
+bool CameraHook_CanPaceRenderQueue() {
+    Pose6DoF head{};
+    return g_FirstPersonEnabled&&CameraHook_IsActive()&&!CameraHook_IsCinematic()&&
+        g_WorldPresentationOwner.owns(GetCurrentThreadId(),GetTickCount64())&&
+        XrHost::Get().HasRealXr()&&XrHost::Get().GetHeadPose(head);
+}
+unsigned CameraHook_GetRenderedActivity() {
+    return g_ActivitySourceFrame==g_StereoSourceFrame?g_RenderedActivity:blvr_perf::UnknownActivity;
+}
 void CameraHook_ResetProfiler() { gpuProfiler.reset(); }
 
 unsigned CameraHook_GetSoloNextNote() {

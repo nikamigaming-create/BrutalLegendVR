@@ -3,6 +3,21 @@
 #include <algorithm>
 
 namespace BLVR {
+// Cinematic/tutorial snapshots can retain a 50 cm near plane after the
+// gameplay camera stops updating. Apply the VR depth range to the rendered
+// eyes as well as the chase camera, retaining the native far plane.
+inline bool FirstPersonNearProjection(float matrix[16],float nearDistance) {
+    for(int k=0;k<16;++k)if(!std::isfinite(matrix[k]))return false;
+    if(!(nearDistance>0)||!std::isfinite(nearDistance)||matrix[10]>-1.f||
+       std::fabs(matrix[11]+1.f)>.0001f||std::fabs(matrix[15])>.0001f||!(matrix[14]<0))return false;
+    const bool infinite=matrix[10]==-1.f;
+    const double farDistance=infinite?0:double(matrix[14])/(double(matrix[10])+1);
+    if(!infinite&&(!std::isfinite(farDistance)||farDistance<=nearDistance))return false;
+    const float depth=infinite?-1.f:static_cast<float>(-farDistance/(farDistance-nearDistance));
+    const float offset=infinite?-nearDistance:static_cast<float>(-farDistance*nearDistance/(farDistance-nearDistance));
+    matrix[10]=depth;matrix[14]=offset;
+    return true;
+}
 inline constexpr float HeadsetCullSetbackMeters=3.0f;
 // Conservative binocular bounds around a head-centered camera. Eight degrees
 // cover pose changes between scene collection and submission. A small setback

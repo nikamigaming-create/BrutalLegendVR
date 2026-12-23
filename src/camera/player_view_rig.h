@@ -29,5 +29,16 @@ struct TrackedWeaponAttachment {
 };
 bool PlayerViewRig_ReadWeaponAttachment(uint32_t handle,void* scene,
     uint64_t poseFrame,int64_t displayTime,uint64_t epoch,TrackedWeaponAttachment&);
+// A visual particle is born on the simulation thread, before its eventual
+// render packet exists. Retain only the last successfully submitted weapon
+// pose for that birth; later frames must not drag its world-space history.
+void PlayerViewRig_PublishEffectPose(uint64_t sourceFrame);
+bool PlayerViewRig_ReadEffectBirthPose(uint32_t weapon,uintptr_t actor,uint64_t now,
+                                     TrackedWeaponAttachment&);
 void PlayerViewRig_End();
+bool PlayerViewRig_IsEditedSnapshot(const void* snapshot);
+// Exact matched closed geometry only; native face/hair retain their hidden
+// palette. Available during the current tracked stereo render transaction.
+bool PlayerViewRig_ReadNeckSkin(uint64_t skeletonSignature,float output[12]);
+void PlayerViewRig_SetNeckGeometrySignature(uint64_t skeletonSignature);
 }

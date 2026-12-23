@@ -14,7 +14,7 @@ int main() {
     const uintptr_t base=reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
     constexpr unsigned BoneCount=13;
     uint8_t actor[0x68]{},mesh[0xb0]{},skeleton[0x28]{},animation[0x54]{},pose[0x2c]{},resource[0x50]{},scene[0x1160]{},snapshot[0x138]{},header[8]{};
-    const char names[]="Root\0Neck1\0Head\0Lf_Eye\0Rt_Eye\0Hair\0Lf_Shoulder\0Lf_Wrist\0Rt_Shoulder\0Rt_Wrist\0Wings\0Lf_Patch_Spine2\0Lf_Wing_Hand\0";
+    const char names[]="SpineTop\0Neck1\0Head\0Lf_Eye\0Rt_Eye\0Hair\0Lf_Shoulder\0Lf_Wrist\0Rt_Shoulder\0Rt_Wrist\0Wings\0Lf_Patch_Spine2\0Lf_Wing_Hand\0";
     uint32_t identifiers[BoneCount*2]{};unsigned offset=0;
     for(unsigned i=0;i<BoneCount;++i){identifiers[i*2]=offset;offset+=static_cast<unsigned>(std::strlen(names+offset))+1;}
     int16_t parents[]={-1,0,1,2,2,2,0,6,0,8,0,10,11};
@@ -39,7 +39,9 @@ int main() {
     Check(std::fabs(eye[0]-10.f)<.0001f && std::fabs(eye[1]-3.72f)<.0001f && std::fabs(eye[2]+3.f)<.0001f,"metric eye midpoint keeps feet grounded and excludes animation bob");
     Check(std::memcmp(skin[6],original[6],24*sizeof(float))==0,"wrist and weapon remain unchanged");
     Check(skin[2][0]==0 && skin[5][0]==0,"head and hair collapse");
-    Check(std::memcmp(skin[1],original[1],12*sizeof(float))==0,"neck remains unchanged");
+    Check(skin[1][0]==0&&std::memcmp(skin[1],skin[2],12*sizeof(float))==0,
+        "mixed neck/head vertices close at one anatomical base instead of stretching into view");
+    Check(std::fabs(skin[1][7]-.04f)<.0001f,"neck closure follows its torso parent inside the collar");
     BLVR::PlayerViewRig_End();Check(std::memcmp(skin,original,sizeof(skin))==0,"exact restoration for later passes");
     float collectionEye[3]{};
     Check(BLVR::PlayerViewRig_ReadLiveEyeAnchor(actor,false,collectionEye),"read collection eye without touching render skin");
@@ -198,7 +200,9 @@ int main() {
     BLVR::PlayerViewRig_End();std::memcpy(skin,original,sizeof(skin));
     Check(BLVR::PlayerViewRig_Begin(scene,actor,movingEye,true),"mounted eye begin");
     Check(BLVR::PlayerViewRig_ApplyTracked(rig,headWorld,true),"mounted steering pose retained");
-    Check(std::memcmp(skin[0],original[0],24*sizeof(float))==0,"seated body and neck keep native animation");
+    Check(std::memcmp(skin[0],original[0],12*sizeof(float))==0,"seated body keeps native animation");
+    Check(skin[1][0]==0&&std::fabs(skin[1][7]-.04f)<.0001f,
+        "seated neck closure follows the native torso parent");
     Check(std::memcmp(skin[7],original[7],12*sizeof(float))!=0,"driving left wrist remains freely tracked for waving");
     Check(std::memcmp(skin[8],original[8],24*sizeof(float))==0,"driving right shoulder and wrist retain native wheel contact");
     Check(std::memcmp(skin[10],original[10],36*sizeof(float))==0,"mounted wings keep native body ownership");
@@ -206,7 +210,7 @@ int main() {
     Check(BLVR::PlayerViewRig_Begin(scene,actor,movingEye,true),"mounted free right hand begin");
     Check(BLVR::PlayerViewRig_ApplyTracked(rig,headWorld,true,false),"release wheel frees right hand");
     Check(std::memcmp(skin[9],original[9],12*sizeof(float))!=0,"right wrist tracks after release");
-    Check(std::memcmp(skin[0],original[0],24*sizeof(float))==0,"free right hand keeps seated body");
+    Check(std::memcmp(skin[0],original[0],12*sizeof(float))==0,"free right hand keeps seated body");
     BLVR::PlayerViewRig_End();
     Check(BLVR::PlayerViewRig_Begin(scene,actor,movingEye,true),"mounted lost right grip begin");
     rig.trackedHandMask=1;
@@ -254,6 +258,21 @@ int main() {
     Check(!BLVR::PlayerViewRig_ReadTracked(65,900,7,received),"reader rejects in-progress publication");
     Check(std::memcmp(&received,&beforeMalformed,sizeof(received))==0,"rejected rig reads preserve caller's exact prior output");
     UnmapViewOfFile(history);CloseHandle(mapping);CloseHandle(oldMapping);
+    BLVR::PlayerViewRig_SetNeckGeometrySignature(rig.skeletonSignature);
+    rig.frameId=42;rig.liveAction=0;rig.liveActionWeight=0;rig.trackedHandMask=3;
+    Check(BLVR::PlayerViewRig_Begin(scene,actor,eye),"closed geometry neck transaction begins");
+    float neckSkin[12]{};
+    Check(BLVR::PlayerViewRig_ReadNeckSkin(rig.skeletonSignature,neckSkin),"closed collar fallback before a tracked join");
+    Check(std::memcmp(neckSkin,skin[0],sizeof(neckSkin))==0,"fallback uses this snapshot collar, not an old head pose");
+    Check(!BLVR::PlayerViewRig_ReadNeckSkin(rig.skeletonSignature+1,neckSkin),"neck rejects unmatched geometry skeleton");
+    Check(BLVR::PlayerViewRig_ApplyTracked(rig,headWorld),"articulate head and neck in an owned render transaction");
+    Check(BLVR::PlayerViewRig_ReadNeckSkin(rig.skeletonSignature,neckSkin),"matched closed neck can read articulated skin");
+    Check(std::fabs(neckSkin[0])+std::fabs(neckSkin[1])+std::fabs(neckSkin[2])>.1f,"closed mesh receives a noncollapsed neck");
+    Check(skin[1][0]==0&&skin[2][0]==0,"native neck and face stay hidden outside the matched closed draw");
+    BLVR::PlayerViewRig_End();
+    Check(!BLVR::PlayerViewRig_ReadNeckSkin(rig.skeletonSignature,neckSkin),"neck palette cannot escape stereo ownership");
+    Check(std::memcmp(skin,original,sizeof(skin))==0,"articulated torso and neck restore exact native skin");
+    BLVR::PlayerViewRig_SetNeckGeometrySignature(0);
     Put(snapshot,0xe0,actor);Check(!BLVR::PlayerViewRig_Begin(scene,actor,eye),"reject unrelated owner");
     Check(std::memcmp(skin,original,sizeof(skin))==0,"NPC skin untouched");
     std::puts("PASS: standing/seated anchors, live native attacks and whole-wing poses, tracking loss/reacquisition, version and singular-transform rejection, exact skin restoration");

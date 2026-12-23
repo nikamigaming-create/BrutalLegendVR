@@ -1,6 +1,7 @@
 #include "player_view_rig.h"
 #include "tracked_basis.h"
 #include "shadow_transform.h"
+#include "head_neck_ik.h"
 #include "../bridge/eddie_dimensions.h"
 #include "../bridge/native_hand_bridge.h"
 #include "../input/control_bindings.h"
@@ -19,7 +20,7 @@ constexpr unsigned MaxBones = 512;
 struct Binding {
     const uint8_t* resource = nullptr;
     unsigned count = 0;
-    int head = -1, neck = -1, leftEye = -1, rightEye = -1;
+    int head = -1, neck = -1, leftEye = -1, rightEye = -1, collar = -1;
     bool hidden[MaxBones]{};
     bool wing[MaxBones]{};
     int wingRootParent[MaxBones]{};
@@ -48,6 +49,12 @@ void* editedScene=nullptr;
 uint32_t weaponHandles[2]{0xffffffffu,0xffffffffu};
 uint64_t activeRigPose=0,activeRigEpoch=0;
 int64_t activeRigDisplayTime=0;
+float solvedNeckSkin[12]{};
+bool solvedNeckValid=false;
+uint64_t neckGeometrySignature=0;
+SRWLOCK effectPoseLock=SRWLOCK_INIT;
+struct EffectPose {TrackedWeaponAttachment weapon{};uintptr_t actor=0;uint64_t source=0,tick=0;};
+EffectPose effectPose;
 
 template<class T> T Read(const void* object, unsigned offset) {
     return *reinterpret_cast<const T*>(static_cast<const uint8_t*>(object) + offset);
@@ -67,6 +74,7 @@ bool Bind(const uint8_t* resource) {
         binding.signature=blvr_xr_bridge::RigNameHash(binding.signature,name);
         if (std::strcmp(name,"Head")==0) binding.head=i;
         if (std::strcmp(name,"Neck1")==0) binding.neck=i;
+        if (std::strcmp(name,"SpineTop")==0) binding.collar=i;
         if (std::strcmp(name,"Lf_Eye")==0) binding.leftEye=i;
         if (std::strcmp(name,"Rt_Eye")==0) binding.rightEye=i;
         for(int hand=0;hand<2;++hand)if(std::strncmp(name,hand==0?"Lf_":"Rt_",3)==0) {
@@ -107,8 +115,14 @@ bool Bind(const uint8_t* resource) {
         binding.eyeCenter[k]=(binding.reference[binding.leftEye][12+k]+binding.reference[binding.rightEye][12+k])*.5f;
     for (unsigned i=0;i<count;++i) {
         int ancestor=i;
-        while (ancestor>=0 && ancestor!=binding.head) ancestor=parents[ancestor];
-        binding.hidden[i] = ancestor==binding.head;
+        // The owned face and beard have mixed Head/Neck1 weights. Hiding
+        // Head alone leaves those vertices stretched between the neck and
+        // their original facial positions, directly inside the VR view.
+        // Keep the native branch hidden. Only an exact matched closed mesh
+        // receives the solved neck palette for its own colour/depth draws;
+        // unrecognized faces, hair and material variants never get unhidden.
+        while (ancestor>=0 && ancestor!=binding.neck) ancestor=parents[ancestor];
+        binding.hidden[i] = ancestor==binding.neck;
     }
     binding.resource=resource; binding.count=count;
     Log("Player rig bound resource=%p bones=%u Head=%d eyes=%d/%d Neck1=%d",
@@ -120,6 +134,18 @@ void SkinnedJoint(const float* skin, unsigned joint, float output[3]) {
     const float* m=skin+joint*12;
     for (int k=0;k<3;++k)
         output[k]=m[k*4]*reference[0]+m[k*4+1]*reference[1]+m[k*4+2]*reference[2]+m[k*4+3];
+}
+void CloseFirstPersonNeck(float* skin,unsigned count) {
+    // Neck1 is above the shirt opening in the owned rig. Closing there makes
+    // a visible pointed surface when looking down. Its parent (SpineTop) is
+    // inside the collar: close the removed branch there, following this frame's
+    // torso deformation, without moving the camera, shoulders or visible body.
+    const int parent=binding.parent[binding.neck];
+    float collar[3];SkinnedJoint(skin,parent>=0?parent:binding.neck,collar);
+    for(unsigned i=0;i<count;++i)if(binding.hidden[i]) {
+        std::memset(skin+i*12,0,12*sizeof(float));
+        for(int k=0;k<3;++k)skin[i*12+k*4+3]=collar[k];
+    }
 }
 uint8_t* FindSnapshot(uint8_t* scene,const void* renderOwner,uintptr_t base) {
     // The native opaque, visible and secondary lists contain the same
@@ -220,6 +246,50 @@ void SolveLiveArm(float model[MaxBones][16],int hand,FXMMATRIX requested) {
             Store(model[forearm],Load(model[forearm])*rotation);
         }
     }
+}
+bool ArticulateNeck(const float headToBody[16],float skins[MaxBones][16]) {
+    const int collar=binding.parent[binding.neck];
+    if(collar<0||collar!=binding.collar||binding.signature!=neckGeometrySignature)return true;
+    HeadNeckSolution solution;
+    const XMVECTOR eye=XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(binding.eyeCenter));
+    if(!SolveHeadNeck(Load(binding.reference[collar]).r[3],Load(binding.reference[binding.neck]).r[3],
+        Load(binding.reference[binding.head]).r[3],eye,Load(skins[collar]),Load(headToBody),solution))return false;
+    float model[MaxBones][16]{};
+    for(unsigned i=0;i<editedCount;++i)Store(model[i],Load(binding.reference[i])*Load(skins[i]));
+    XMMATRIX wrists[2]{XMMatrixIdentity(),XMMatrixIdentity()};
+    for(int hand=0;hand<2;++hand)if(binding.wrist[hand]>=0)wrists[hand]=Load(model[binding.wrist[hand]]);
+    const XMMATRIX delta=XMMatrixInverse(nullptr,Load(skins[collar]))*solution.collar;
+    for(unsigned i=0;i<editedCount;++i)if(Descendant(i,collar))Store(model[i],Load(model[i])*delta);
+    // Spread the correction through the authored spine instead of opening a
+    // hinge at the shirt collar. Pelvis, seated root and the game camera stay
+    // owned by their existing movement/seat policy.
+    int chain[16]{},count=0;
+    for(int i=binding.parent[collar];i>0&&count<16;i=binding.parent[i])chain[count++]=i;
+    for(int k=0;k<count;++k) {
+        const float weight=float(count-k)/float(count+1);
+        const XMMATRIX partial=Blend(XMMatrixIdentity(),delta,weight);
+        for(unsigned i=0;i<editedCount;++i) {
+            if(Descendant(i,collar)||!Descendant(i,chain[k]))continue;
+            // A side branch inherits its nearest corrected spine, including
+            // every membrane/deformation joint of the native wings.
+            bool closer=false;
+            for(int j=0;j<k;++j)closer|=Descendant(i,chain[j]);
+            if(!closer)Store(model[i],Load(model[i])*partial);
+        }
+    }
+    Store(model[binding.neck],Load(binding.reference[binding.neck])*solution.neck);
+    for(unsigned i=0;i<editedCount;++i)if(Descendant(i,binding.head))
+        Store(model[i],Load(binding.reference[i])*solution.head);
+    // The collar can move with a deep nod; hands must retain their source
+    // controller/steering-wheel targets and get new elbow positions.
+    for(int hand=0;hand<2;++hand)if(binding.wrist[hand]>=0)SolveLiveArm(model,hand,wrists[hand]);
+    for(unsigned i=0;i<editedCount;++i) {
+        Store(skins[i],XMMatrixInverse(nullptr,Load(binding.reference[i]))*Load(model[i]));
+        if(!AffineMatrix(skins[i]))return false;
+    }
+    for(int r=0;r<3;++r)for(int c=0;c<4;++c)solvedNeckSkin[r*4+c]=skins[binding.neck][c*4+r];
+    solvedNeckValid=true;
+    return true;
 }
 bool RetargetLive(const blvr_xr_bridge::RigFrame& rig,const float headToBody[16],
                   const float world[16],float skins[MaxBones][16],float weapons[2][16]) {
@@ -431,6 +501,7 @@ bool PlayerViewRig_ReadLiveEyeAnchor(void* actor,bool mounted,float eyeWorld[3])
     } __except(EXCEPTION_EXECUTE_HANDLER) {return false;}
 }
 
+bool PlayerViewRig_IsEditedSnapshot(const void* snapshot) {return editedSkin&&snapshot==editedSnapshot;}
 bool PlayerViewRig_Begin(void* scenePointer,void* actor,float eyeWorld[3],bool mounted) {
     PlayerViewRig_End();
     if (!scenePointer || !actor) return false;
@@ -493,7 +564,7 @@ bool PlayerViewRig_Begin(void* scenePointer,void* actor,float eyeWorld[3],bool m
             if (!std::isfinite(eyeWorld[k]) || !std::isfinite(neck[k])) return false;
         }
         // Copy before touching the render-owned skin matrices. Collapse only
-        // the named Head subtree to Neck1; shoulders, wrists and weapon sockets
+        // the named Neck1 subtree to its base; shoulders, wrists and weapon sockets
         // retain every byte of their authored skin transforms.
         std::memcpy(savedSkin,skin,paletteCount*12*sizeof(float));
         editedSkin=skin;editedCount=paletteCount;
@@ -520,10 +591,7 @@ bool PlayerViewRig_Begin(void* scenePointer,void* actor,float eyeWorld[3],bool m
                 }
             }
         } __except(EXCEPTION_EXECUTE_HANDLER) {weaponWorld[0]=weaponWorld[1]=nullptr;}
-        for (unsigned i=0;i<editedCount;++i) if (binding.hidden[i]) {
-            std::memset(skin+i*12,0,12*sizeof(float));
-            for (int k=0;k<3;++k) skin[i*12+k*4+3]=neck[k];
-        }
+        CloseFirstPersonNeck(skin,editedCount);
         if (++published<=3 || published%300==0)
             Log("Player rig frame=%u actor=%p snapshot=%p palette=%u/%u eye=(%.3f,%.3f,%.3f) animatedLocalEye=(%.3f,%.3f,%.3f) headHidden=1 mounted=%d",
                 published,actor,snapshot,editedCount,binding.count,eyeWorld[0],eyeWorld[1],eyeWorld[2],center[0],center[1],center[2],mounted);
@@ -554,6 +622,7 @@ bool PlayerViewRig_ReadTracked(uint64_t frame,int64_t displayTime,uint64_t epoch
     out=candidate;return true;
 }
 bool PlayerViewRig_ApplyTracked(const blvr_xr_bridge::RigFrame& rig,const float headWorld[16],bool nativeDrivingPose,bool wheelGrip) {
+    solvedNeckValid=false;
     if(!editedSkin||!editedSnapshot||rig.boneCount>blvr_xr_bridge::RigBones||rig.boneCount!=binding.count||rig.skeletonSignature!=binding.signature||rig.selectedWeapon>2||
        rig.version!=blvr_xr_bridge::RigVersion||rig.structBytes!=sizeof(rig)||rig.trackedHandMask>3||rig.supportHeld>1||
        (rig.presentationFlags&~blvr_xr_bridge::RigChestGuitar)||rig.guitarFret>24)return false;
@@ -580,16 +649,17 @@ bool PlayerViewRig_ApplyTracked(const blvr_xr_bridge::RigFrame& rig,const float 
         for(unsigned i=0;i<editedCount;++i)MultiplyCameraMatrices(rig.skinToHead[i],headToBody,transformedSkin[i]);
         for(int i=0;i<2;++i)MultiplyCameraMatrices(rig.weaponToHead[i],headWorld,transformedWeapons[i]);
         if(!nativeDrivingPose&&!RetargetLive(rig,headToBody,world,transformedSkin,transformedWeapons))return false;
+        if(nativeDrivingPose)for(unsigned i=0;i<editedCount;++i) {
+            if(binding.arm[i]&&(!wheelGrip||binding.leftArm[i])&&
+                (rig.trackedHandMask&(binding.leftArm[i]?1u:2u)))continue;
+            transformedSkin[i][15]=1;
+            for(int r=0;r<3;++r)for(int c=0;c<4;++c)transformedSkin[i][c*4+r]=savedSkin[i][r*4+c];
+        }
+        if(!ArticulateNeck(headToBody,transformedSkin))return false;
         for(unsigned i=0;i<editedCount;++i) {
-            if(nativeDrivingPose&&(!binding.arm[i]||(wheelGrip&&!binding.leftArm[i])))continue;
-            if(nativeDrivingPose&&binding.arm[i]&&!(rig.trackedHandMask&(binding.leftArm[i]?1u:2u)))continue;
             for(int r=0;r<3;++r)for(int c=0;c<4;++c)editedSkin[i*12+r*4+c]=transformedSkin[i][c*4+r];
         }
-        float neck[3];SkinnedJoint(editedSkin,binding.neck,neck);
-        for(unsigned i=0;i<editedCount;++i)if(binding.hidden[i]) {
-            std::memset(editedSkin+i*12,0,12*sizeof(float));
-            for(int k=0;k<3;++k)editedSkin[i*12+k*4+3]=neck[k];
-        }
+        CloseFirstPersonNeck(editedSkin,editedCount);
         for(int i=0;i<2;++i)if(!nativeDrivingPose&&weaponWorld[i]) {
             editedWeaponWorld[i]=weaponWorld[i];std::memcpy(savedWeaponWorld[i],weaponWorld[i],64);
             float* transformed=transformedWeapons[i];
@@ -607,6 +677,14 @@ bool PlayerViewRig_ApplyTracked(const blvr_xr_bridge::RigFrame& rig,const float 
         return true;
     } __except(EXCEPTION_EXECUTE_HANDLER) {PlayerViewRig_End();return false;}
 }
+bool PlayerViewRig_ReadNeckSkin(uint64_t signature,float output[12]) {
+    if(!editedSkin||!editedSnapshot||signature!=binding.signature||binding.collar<0)return false;
+    // Tracking/pose joins can fail. The safe fallback is still a closed neck
+    // following this render snapshot's collar, never the original open mesh.
+    const float* source=activeRigPose&&solvedNeckValid?solvedNeckSkin:editedSkin+binding.collar*12;
+    std::memcpy(output,source,sizeof(solvedNeckSkin));return true;
+}
+void PlayerViewRig_SetNeckGeometrySignature(uint64_t signature) {neckGeometrySignature=signature;}
 bool PlayerViewRig_ReadWeaponAttachment(uint32_t handle,void* scene,uint64_t poseFrame,
     int64_t displayTime,uint64_t epoch,TrackedWeaponAttachment& output) {
     if(!editedSkin||!editedSnapshot||scene!=editedScene||!poseFrame||!epoch||
@@ -625,6 +703,30 @@ bool PlayerViewRig_ReadWeaponAttachment(uint32_t handle,void* scene,uint64_t pos
         candidate.handle=handle;candidate.poseFrame=poseFrame;candidate.epoch=epoch;candidate.displayTime=displayTime;
         output=candidate;return true;
     } __except(EXCEPTION_EXECUTE_HANDLER) {return false;}
+}
+static bool EffectBirthEnabled() {
+    static const bool enabled=[] {char option[8]{};GetEnvironmentVariableA("BLVR_TRACKED_EFFECT_BIRTH",option,sizeof(option));return option[0]=='1';}();
+    return enabled;
+}
+void PlayerViewRig_PublishEffectPose(uint64_t sourceFrame) {
+    if(!EffectBirthEnabled())return;
+    EffectPose candidate{};
+    if(sourceFrame&&activeSelectedWeapon>=1&&activeSelectedWeapon<=2&&
+       PlayerViewRig_ReadWeaponAttachment(weaponHandles[activeSelectedWeapon-1],editedScene,
+           activeRigPose,activeRigDisplayTime,activeRigEpoch,candidate.weapon)) {
+        __try {
+            const auto* render=Read<const uint8_t*>(editedSnapshot,0xe0);
+            candidate.actor=render?Read<uintptr_t>(render,0x10):0;
+            candidate.source=sourceFrame;candidate.tick=GetTickCount64();
+        } __except(EXCEPTION_EXECUTE_HANDLER) {candidate={};}
+    }
+    AcquireSRWLockExclusive(&effectPoseLock);effectPose=candidate;ReleaseSRWLockExclusive(&effectPoseLock);
+}
+bool PlayerViewRig_ReadEffectBirthPose(uint32_t weapon,uintptr_t actor,uint64_t now,TrackedWeaponAttachment& output) {
+    AcquireSRWLockShared(&effectPoseLock);const EffectPose candidate=effectPose;ReleaseSRWLockShared(&effectPoseLock);
+    if(!actor||actor!=candidate.actor||!candidate.source||!candidate.weapon.epoch||!candidate.weapon.poseFrame||
+       weapon==0xffffffffu||weapon!=candidate.weapon.handle||now<candidate.tick||now-candidate.tick>50)return false;
+    output=candidate.weapon;return true;
 }
 void PlayerViewRig_PublishRenderedUi(uint64_t sourceFrame,uint64_t poseFrame,
     int64_t displayTime,uint64_t epoch,const float headWorld[16],bool mounted) {
@@ -711,5 +813,6 @@ void PlayerViewRig_End() {
     activeRigPose=activeRigEpoch=0;activeRigDisplayTime=0;
     activeSelectedWeapon=0;
     activeTrackedHands=0;
+    solvedNeckValid=false;
 }
 }

@@ -62,6 +62,8 @@ CONTROL_HELP = {
     'solo_accept_alternate': 'Alternative confirmation for solo and held stage build wheels. For build confirmation, choose an input not required by the held build chord.',
     'build_research_alternate': 'Research/upgrade input only while the native build wheel is open and held. Defaults to left trigger; choose an input not required by the held build chord.',
     'opening_confirm_alternate': 'Alternative input for confirming the opening menu.',
+    'sayings_left': 'First input in the Eddie sayings wheel chord; hold with Sayings right.',
+    'sayings_right': 'Second input in the Eddie sayings wheel chord; default: both stick clicks.',
     'movement_stick': 'Walking and vehicle steering stick.', 'turn_stick': 'Snap-turn stick, including horizontal room turning in the opening. Native carousel navigation follows UiLeft/UiRight separately.',
     'radial_stick': 'Selection stick for solo and stage build wheels; also switches targets.',
     'opening_menu_stick': 'Vertical selection stick for the opening menu. Horizontal native carousel choices follow UiLeft/UiRight; room turning follows Turn stick.',
@@ -123,6 +125,7 @@ def atomic_text(path, text):
 def prepare(root, game, progress=print):
     from import_eddie_assets import import_owned
     from build_eddie_rig import build
+    from build_first_person_geometry import build as build_closed_body
     logger = blvr_support.start_logging(root)
     notify = progress
     def progress(text):
@@ -135,6 +138,8 @@ def prepare(root, game, progress=print):
     import_owned(game, root / 'artifacts/eddie-assets', progress)
     progress('Preparing tracked hands and equipment...')
     build(root / 'artifacts/eddie-assets', root / 'artifacts/eddie-rig')
+    progress('Preparing the closed first-person body...')
+    build_closed_body(root / 'artifacts/eddie-assets', root / 'artifacts/eddie-rig/first-person.capcache')
     if not (root / 'artifacts/eddie-rig/eddie.rigcache').is_file():
         raise ValueError('Model preparation did not produce a rig.')
     from blvr_assets_check import validate
@@ -485,7 +490,7 @@ def gui(root, controls_only=False, settings_only=False, launch=False):
         dirty = control_snapshot(current) != saved_snapshot
         controls_status.set('Unsaved changes — Save controls to apply them during play.' if dirty else
             'Saved. Changes reload within 250 ms; release held buttons before continuing.' if saved else
-            '51 game actions + 20 VR controls. The saved layout is active during play.')
+            '51 game actions + 22 VR controls. The saved layout is active during play.')
         grip = current['controls']['command_grip']; click = current['controls']['command_click']
         left = current['controls']['earthshaker_left']; right = current['controls']['earthshaker_right']
         chords_text.set(f'Command chord: {display_binding(grip)} + {display_binding(click)}.\n'
@@ -592,7 +597,6 @@ def gui(root, controls_only=False, settings_only=False, launch=False):
         ('guitar_distance_cm', 'Guitar in front (cm)', list(range(20, 71, 5))),
         ('guitar_angle_degrees', 'Neck angle (degrees)', list(range(0, 71, 5))),
         ('guitar_face_degrees', 'String face upward (degrees)', list(range(0, 81, 5))),
-        ('guitar_volume', 'Guitar jam volume (%)', list(range(0, 101, 10))),
     ]:
         row = ttk.Frame(settings_tab); row.pack(fill='x', pady=5)
         ttk.Label(row, text=label, width=29).pack(side='left')

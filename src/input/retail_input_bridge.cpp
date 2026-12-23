@@ -276,6 +276,7 @@ uintptr_t __cdecl HookBuild(void* state, const void* record, int mask, int conte
         touch.hostRadial=rightActive&&(right.activeFlags&HostRadialMetadata)!=0;
         touch.hostAccept=rightActive&&(right.activeFlags&HostAcceptMetadata)!=0;
         touch.hostConfirm=rightActive&&(right.activeFlags&HostConfirmMetadata)!=0;
+        touch.hostSayings=(right.activeFlags&HostSayingsMetadata)!=0;
         // Selection and native UI/driving context survive a lost hand, but
         // generated button pulses must release with their source controller.
         touch.weapon=right.reserved[0];touch.physical=rightActive?right.reserved[1]:0;
@@ -303,8 +304,8 @@ uintptr_t __cdecl HookBuild(void* state, const void* record, int mask, int conte
         StickValues(touch,bindings.turnStick,lookX,lookY);
         StickValues(touch,bindings.radialStick,radialX,radialY);
         if(rightActive&&(right.activeFlags&HostRadialAxesMetadata))UnpackRadialAxes(left.reserved[1],radialX,radialY);
-        if(recenterChord)moveX=moveY=lookX=lookY=radialX=radialY=0;
-        const bool pause=controls.buttons[UiStart]||controls.buttons[Journal];
+        if(recenterChord||touch.hostSayings)moveX=moveY=lookX=lookY=radialX=radialY=0;
+        const bool pause=controls.buttons[UiStart]||controls.buttons[Journal]||touch.hostSayings;
         if(rightActive && touch.driving && !controls.command && !pause && moveX==0 &&
            (right.activeFlags&WheelSteeringMetadata)) {
             float wheel=0;std::memcpy(&wheel,&left.reserved[0],sizeof(wheel));
@@ -312,9 +313,9 @@ uintptr_t __cdecl HookBuild(void* state, const void* record, int mask, int conte
         }
         if(controls.command||controls.radial||controls.build||controls.targeting||touch.soloNotes)lookX=lookY=0;
         if (gameplayMapper) gameplayMapper(moveX, moveY, lookX, lookY, context == 0);
-        float menuX=recenterChord?0:ScopedInputStrength(touch,UiRight,controls.command,bindings)-ScopedInputStrength(touch,UiLeft,controls.command,bindings);
-        float menuY=recenterChord?0:ScopedInputStrength(touch,UiUp,controls.command,bindings)-ScopedInputStrength(touch,UiDown,controls.command,bindings);
-        if(!recenterChord&&rightActive&&(right.activeFlags&HostOpeningAxesMetadata))UnpackRadialAxes(left.reserved[1],menuX,menuY);
+        float menuX=(recenterChord||touch.hostSayings)?0:ScopedInputStrength(touch,UiRight,controls.command,bindings)-ScopedInputStrength(touch,UiLeft,controls.command,bindings);
+        float menuY=(recenterChord||touch.hostSayings)?0:ScopedInputStrength(touch,UiUp,controls.command,bindings)-ScopedInputStrength(touch,UiDown,controls.command,bindings);
+        if(!recenterChord&&!touch.hostSayings&&rightActive&&(right.activeFlags&HostOpeningAxesMetadata))UnpackRadialAxes(left.reserved[1],menuX,menuY);
         raw.axes[0][0]=std::clamp(raw.axes[0][0]+menuX,-1.f,1.f);
         raw.axes[0][1]=std::clamp(raw.axes[0][1]+menuY,-1.f,1.f);
         raw.axes[2][0]=std::clamp(raw.axes[2][0]+moveX,-1.f,1.f);

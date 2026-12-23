@@ -2,6 +2,7 @@
 #include "blvr_pose_bridge.h"
 #include "../diagnostics/log.h"
 #include "../diagnostics/telemetry.h"
+#include "../diagnostics/xr_render_wait.h"
 #include <windows.h>
 #include <cmath>
 #include <cstdio>
@@ -652,10 +653,16 @@ bool XrHost::InitBlvrPoseInputBridge() {
         return false;
     }
     Log("XrHost: BLVR bridge mapping opened (384-byte pose/input mailbox).");
+    char pacing[8]{};GetEnvironmentVariableA("BLVR_HOST_FRAME_PACING",pacing,sizeof(pacing));
+    m_BlvrHostPacing=std::strcmp(pacing,"1")==0;
+    if(m_BlvrHostPacing)m_BlvrPoseReadyEvent=OpenEventA(SYNCHRONIZE,FALSE,BlvrPoseInputBridge::PoseReadyEventName);
     return true;
 }
 
 void XrHost::ShutdownBlvrPoseInputBridge() {
+    if(m_BlvrPoseReadyEvent){CloseHandle(m_BlvrPoseReadyEvent);m_BlvrPoseReadyEvent=nullptr;}
+    m_BlvrHostPacing=false;m_BlvrPacedEpoch=m_BlvrPacedFrame=0;
+    xr_render_wait::hostPacedFrame=false;
     if (m_BlvrPoseInputState) {
         UnmapViewOfFile(m_BlvrPoseInputState);
         m_BlvrPoseInputState = nullptr;
@@ -1024,10 +1031,27 @@ void XrHost::Shutdown() {
 }
 
 void XrHost::LatchRenderTracking() {
-    // The native host owns xrWaitFrame/xrLocateViews and publishes HMD,
-    // binocular views and hands together. This is a nonblocking mailbox
-    // read, not another OpenXR frame or an independent per-eye locate.
-    if(m_Initialized&&m_BlvrPoseInputBridgeMode)UpdateBlvrPoseInputBridge();
+    xr_render_wait::hostPacedFrame=false;
+    if(!m_Initialized||!m_BlvrPoseInputBridgeMode)return;
+    UpdateBlvrPoseInputBridge();
+    if(!m_BlvrHostPacing||!m_BlvrPoseReadyEvent)return;
+    // xrWaitFrame remains exclusively in the host. One bounded wait joins
+    // this stereo render to a new coherent host publication. Stale/coalesced
+    // event signals cannot substitute for a validated epoch and frame.
+    const auto deadline=GetTickCount64()+22;
+    for(;;) {
+        const bool valid=m_BlvrPoseInputPoseValid&&m_BlvrPoseInputViewsValid;
+        if(xr_render_wait::IsNewPose(m_BlvrPoseInputProducerEpoch,m_BlvrPoseInputLastFrame,
+            m_BlvrPacedEpoch,m_BlvrPacedFrame,valid)) {
+            m_BlvrPacedEpoch=m_BlvrPoseInputProducerEpoch;
+            m_BlvrPacedFrame=m_BlvrPoseInputLastFrame;
+            xr_render_wait::hostPacedFrame=true;return;
+        }
+        const auto now=GetTickCount64();
+        if(!valid||now>=deadline)return;
+        if(WaitForSingleObject(m_BlvrPoseReadyEvent,static_cast<DWORD>(deadline-now))!=WAIT_OBJECT_0)return;
+        UpdateBlvrPoseInputBridge();
+    }
 }
 
 void XrHost::Update() {

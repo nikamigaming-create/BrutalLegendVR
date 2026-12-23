@@ -4,6 +4,24 @@
 #include <cstring>
 
 namespace BLVR {
+inline void SetPoseInput(blvr_xr_bridge::PoseBridge& frame,TouchInput input,float value) {
+    using namespace blvr_xr_bridge;
+    auto& l=frame.controllers[0];auto& r=frame.controllers[1];
+    const auto button=[&](auto& c,uint32_t bit){if(value>.5f)c.buttons|=bit;else c.buttons&=~bit;};
+    switch(input) {
+    case TI::A:button(r,ControllerPrimaryClick);break;case TI::B:button(r,ControllerSecondaryClick);break;
+    case TI::X:button(l,ControllerPrimaryClick);break;case TI::Y:button(l,ControllerSecondaryClick);break;
+    case TI::LeftClick:button(l,ControllerThumbstickPressed);break;case TI::RightClick:button(r,ControllerThumbstickPressed);break;
+    case TI::Menu:button(l,ControllerMenuClick);button(r,ControllerMenuClick);break;
+    case TI::LeftTrigger:l.trigger=value;break;case TI::RightTrigger:r.trigger=value;break;
+    case TI::LeftGrip:l.squeeze=value;break;case TI::RightGrip:r.squeeze=value;break;
+    case TI::LeftUp:l.thumbstickY=value;break;case TI::LeftDown:l.thumbstickY=-value;break;
+    case TI::LeftLeft:l.thumbstickX=-value;break;case TI::LeftRight:l.thumbstickX=value;break;
+    case TI::RightUp:r.thumbstickY=value;break;case TI::RightDown:r.thumbstickY=-value;break;
+    case TI::RightLeft:r.thumbstickX=-value;break;case TI::RightRight:r.thumbstickX=value;break;
+    case TI::None:break;
+    }
+}
 inline TouchControls TouchFromPose(const blvr_xr_bridge::PoseBridge& frame) {
     using namespace blvr_xr_bridge;
     const auto& l=frame.controllers[0];const auto& r=frame.controllers[1];
@@ -16,6 +34,7 @@ inline TouchControls TouchFromPose(const blvr_xr_bridge::PoseBridge& frame) {
     t.menu=((l.buttons|r.buttons)&ControllerMenuClick)!=0;
     t.hostRadial=(r.activeFlags&HostRadialMetadata)!=0;t.hostAccept=(r.activeFlags&HostAcceptMetadata)!=0;
     t.buildRadial=(r.activeFlags&BuildRadialMetadata)!=0;
+    t.hostSayings=(r.activeFlags&HostSayingsMetadata)!=0;
     return t;
 }
 inline uint32_t PackRadialAxes(float x,float y) {

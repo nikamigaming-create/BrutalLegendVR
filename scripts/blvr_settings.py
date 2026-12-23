@@ -8,12 +8,12 @@ DEFAULTS = {
     'runtime_json': '', 'render_resolution': 1536, 'frame_limit_fps': 90,
     'edge_aa': True, 'telemetry': False, 'performance_logging': False,
     'guitar_height_cm': 53, 'guitar_distance_cm': 38,
-    'guitar_angle_degrees': 35, 'guitar_face_degrees': 50, 'guitar_volume': 65,
+    'guitar_angle_degrees': 35, 'guitar_face_degrees': 50,
 }
 LIMITS = {
     'render_resolution': (720, 2048), 'frame_limit_fps': (45, 144),
     'guitar_height_cm': (25, 85), 'guitar_distance_cm': (20, 70),
-    'guitar_angle_degrees': (0, 70), 'guitar_face_degrees': (0, 80), 'guitar_volume': (0, 100),
+    'guitar_angle_degrees': (0, 70), 'guitar_face_degrees': (0, 80),
 }
 
 
@@ -25,6 +25,8 @@ def load(root):
     except (OSError, ValueError, UnicodeError):
         saved = {}
     result = {**DEFAULTS, **saved}
+    # Retired host synthesizer; native guitar actions own their game audio.
+    result.pop('guitar_volume', None)
     for key, (minimum, maximum) in LIMITS.items():
         value = result[key]
         if type(value) is not int or not minimum <= value <= maximum:

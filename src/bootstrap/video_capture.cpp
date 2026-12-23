@@ -1,4 +1,6 @@
 #include "video_capture.h"
+#include "eye_tonemap.h"
+#include "gpu_eye_transport.h"
 #include "../diagnostics/frame_profiler.h"
 #include "blvr_frame_bridge.h"
 #include "../bridge/blvr_ui_bridge.h"
@@ -29,17 +31,40 @@ static BlvrFrameTransport::FrameBridge* g_BlvrFrameDescriptor = nullptr;
 static HANDLE g_BlvrFrameCpuMapping = nullptr;
 static BlvrFrameTransport::CpuFrameMailbox* g_BlvrFrameCpu = nullptr;
 static uint64_t g_BlvrFrameTransaction = 0;
+PublishedFrameStamp VideoCapture_GetPublishedFrameStamp() {
+    if(!g_BlvrFrameDescriptor)return {};
+    const LONG before=g_BlvrFrameDescriptor->publicationSequence;
+    if(!before||(before&1))return {};
+    MemoryBarrier();
+    PublishedFrameStamp result{g_BlvrFrameDescriptor->sourceFrameId[0],
+        g_BlvrFrameDescriptor->transactionId,g_BlvrFrameDescriptor->producerEpoch};
+    MemoryBarrier();
+    return g_BlvrFrameDescriptor->publicationSequence==before?result:PublishedFrameStamp{};
+}
 static uint32_t g_BlvrFrameSlot = 0;
 struct StereoEyeBuffer {
-    std::vector<uint8_t> pixels;
+    // View into an unpublished mailbox slot. The slot stays odd while either
+    // eye is being written; only a complete matching pair makes it readable.
+    struct Pixels {
+        uint8_t* pointer=nullptr;size_t bytes=0;
+        uint8_t* data() const {return pointer;}
+        size_t size() const {return bytes;}
+        bool empty() const {return !pointer||!bytes;}
+        uint8_t operator[](size_t i) const {return pointer[i];}
+    } pixels;
+    uint32_t slot=0;
+    uint64_t transaction=0;
     uint32_t width = 0;
     uint32_t height = 0;
     uint64_t sourceFrameId = 0;
     uint64_t poseSequence = 0;
     int64_t renderedDisplayTime = 0;
     bool valid = false;
+    bool gpu = false;
 };
 static StereoEyeBuffer g_StereoEyeBuffers[2];
+static EyeTonemap g_EyeTonemap;
+static GpuEyeTransport g_GpuEyes;
 static IDirect3DSurface9* g_StereoResolveSurface = nullptr;
 static IDirect3DSurface9* g_StereoScaledSurface = nullptr;
 static IDirect3DSurface9* g_StereoReadbackSurface = nullptr;
@@ -67,13 +92,57 @@ static uint32_t g_StereoPairRejectLogs = 0;
 static HANDLE g_NativeUiHandle = nullptr;
 static blvr_ui_bridge::Header* g_NativeUi = nullptr;
 static IDirect3DSurface9* g_NativeUiScaled = nullptr;
-static IDirect3DSurface9* g_NativeUiReadback = nullptr;
+struct NativeUiReadback {
+    IDirect3DSurface9* surface=nullptr;
+    IDirect3DQuery9* complete=nullptr;
+    uint64_t frame=0,tick=0,order=0;
+    uint32_t flags=0;
+    bool pending=false;
+};
+static NativeUiReadback g_NativeUiReadbacks[3];
+static uint64_t g_NativeUiOrder=0;
 static UINT g_NativeUiWidth = 0, g_NativeUiHeight = 0;
+static IDirect3DSurface9* g_NativeUiDraw = nullptr;
+static IDirect3DSurface9* g_NativeUiPrevious = nullptr;
+static D3DVIEWPORT9 g_NativeUiViewport{};
+
+bool VideoCapture_BeginNativeUi(IDirect3DDevice9* device) {
+    if(!device||g_NativeUiPrevious)return false;
+    IDirect3DSurface9* previous=nullptr;
+    if(FAILED(device->GetRenderTarget(0,&previous))||!previous)return false;
+    D3DSURFACE_DESC desc{},cached{};
+    previous->GetDesc(&desc);
+    if(g_NativeUiDraw)g_NativeUiDraw->GetDesc(&cached);
+    if(cached.Width!=desc.Width||cached.Height!=desc.Height) {
+        if(g_NativeUiDraw)g_NativeUiDraw->Release();
+        g_NativeUiDraw=nullptr;
+        device->CreateRenderTarget(desc.Width,desc.Height,D3DFMT_A8R8G8B8,
+            D3DMULTISAMPLE_NONE,0,FALSE,&g_NativeUiDraw,nullptr);
+    }
+    if(!g_NativeUiDraw||FAILED(device->GetViewport(&g_NativeUiViewport))||
+        FAILED(device->SetRenderTarget(0,g_NativeUiDraw))) {previous->Release();return false;}
+    g_NativeUiPrevious=previous;
+    device->SetViewport(&g_NativeUiViewport);
+    device->Clear(0,nullptr,D3DCLEAR_TARGET,0,1.f,0);
+    return true;
+}
+void VideoCapture_EndNativeUi(IDirect3DDevice9* device) {
+    if(!g_NativeUiPrevious)return;
+    // Retail's subsequent desktop composite still consumes its own target.
+    device->StretchRect(g_NativeUiDraw,nullptr,g_NativeUiPrevious,nullptr,D3DTEXF_NONE);
+    device->SetRenderTarget(0,g_NativeUiPrevious);
+    device->SetViewport(&g_NativeUiViewport);
+    g_NativeUiPrevious->Release();g_NativeUiPrevious=nullptr;
+}
 
 static void ReleaseNativeUiSurfaces() {
     if (g_NativeUiScaled) g_NativeUiScaled->Release();
-    if (g_NativeUiReadback) g_NativeUiReadback->Release();
-    g_NativeUiScaled = g_NativeUiReadback = nullptr;
+    for(auto& slot:g_NativeUiReadbacks) {
+        if(slot.complete)slot.complete->Release();
+        if(slot.surface)slot.surface->Release();
+        slot={};
+    }
+    g_NativeUiScaled = nullptr;
     g_NativeUiWidth = g_NativeUiHeight = 0;
     if (g_NativeUi) {
         InterlockedIncrement(&g_NativeUi->sequence);
@@ -90,6 +159,8 @@ void VideoCapture_CaptureNativeUi(IDirect3DDevice9* device, uint64_t sourceFrame
     VrPrompts_Publish(g_BlvrFrameDescriptor->producerEpoch);
     IDirect3DSurface9* source = nullptr;
     if (FAILED(device->GetRenderTarget(0, &source)) || !source) return;
+    // Only our isolated scene-owned display target can publish HUD content.
+    if(source!=g_NativeUiDraw||!g_NativeUiPrevious) {source->Release();return;}
     D3DSURFACE_DESC desc{};
     source->GetDesc(&desc);
     // Flash's target has a meaningful alpha channel. Never key out black:
@@ -106,25 +177,55 @@ void VideoCapture_CaptureNativeUi(IDirect3DDevice9* device, uint64_t sourceFrame
     const UINT height = std::max(1u, UINT(desc.Height * scale));
     if (width != g_NativeUiWidth || height != g_NativeUiHeight) {
         ReleaseNativeUiSurfaces();
-        if (FAILED(device->CreateRenderTarget(width, height, desc.Format,
-            D3DMULTISAMPLE_NONE, 0, FALSE, &g_NativeUiScaled, nullptr)) ||
-            FAILED(device->CreateOffscreenPlainSurface(width, height, desc.Format,
-                D3DPOOL_SYSTEMMEM, &g_NativeUiReadback, nullptr))) {
+        bool created=SUCCEEDED(device->CreateRenderTarget(width, height, desc.Format,
+            D3DMULTISAMPLE_NONE, 0, FALSE, &g_NativeUiScaled, nullptr));
+        for(auto& slot:g_NativeUiReadbacks) {
+            created=created&&SUCCEEDED(device->CreateOffscreenPlainSurface(width,height,desc.Format,
+                D3DPOOL_SYSTEMMEM,&slot.surface,nullptr));
+            created=created&&SUCCEEDED(device->CreateQuery(D3DQUERYTYPE_EVENT,&slot.complete));
+        }
+        if (!created) {
             ReleaseNativeUiSurfaces(); source->Release(); return;
         }
         g_NativeUiWidth = width; g_NativeUiHeight = height;
     }
+    // Consume only completed work from an earlier frame. Never make the
+    // eye-render thread wait for this frame's Flash pixels to reach the CPU.
+    NativeUiReadback* ready=nullptr;
+    for(auto& slot:g_NativeUiReadbacks) {
+        if(!slot.pending)continue;
+        const HRESULT status=slot.complete->GetData(nullptr,0,0);
+        if(status!=S_OK)continue;
+        if(slot.flags!=flags||GetTickCount64()-slot.tick>250) {slot.pending=false;continue;}
+        if(!ready||slot.order>ready->order)ready=&slot;
+    }
+    D3DLOCKED_RECT locked{};
+    HRESULT lockResult=E_FAIL;
+    if(ready) {
+        blvr_perf::Scope stage(blvr_perf::UiLock);
+        lockResult=ready->surface->LockRect(&locked,nullptr,D3DLOCK_READONLY|D3DLOCK_DONOTWAIT);
+    }
+    // Retire older completed snapshots, without reusing in-flight storage.
+    if(ready&&SUCCEEDED(lockResult))for(auto& slot:g_NativeUiReadbacks)
+        if(&slot!=ready&&slot.pending&&slot.order<ready->order&&slot.complete->GetData(nullptr,0,0)==S_OK)slot.pending=false;
+    NativeUiReadback* destination=nullptr;
+    for(auto& slot:g_NativeUiReadbacks)if(!slot.pending){destination=&slot;break;}
     IDirect3DSurface9* readbackSource = source;
     HRESULT hr = S_OK;
-    if (width != desc.Width || height != desc.Height) {
+    if (destination&&(width != desc.Width || height != desc.Height)) {
         hr = device->StretchRect(source, nullptr, g_NativeUiScaled, nullptr, D3DTEXF_LINEAR);
         readbackSource = g_NativeUiScaled;
     }
-    if (SUCCEEDED(hr)) hr = device->GetRenderTargetData(readbackSource, g_NativeUiReadback);
+    if (destination&&SUCCEEDED(hr)) {
+        blvr_perf::Scope stage(blvr_perf::UiReadback);
+        hr=device->GetRenderTargetData(readbackSource,destination->surface);
+        if(SUCCEEDED(hr)&&SUCCEEDED(destination->complete->Issue(D3DISSUE_END))) {
+            destination->pending=true;destination->frame=sourceFrame;destination->flags=flags;
+            destination->tick=GetTickCount64();destination->order=++g_NativeUiOrder;
+        }
+    }
     source->Release();
-    if (FAILED(hr)) return;
-    D3DLOCKED_RECT locked{};
-    if (FAILED(g_NativeUiReadback->LockRect(&locked, nullptr, D3DLOCK_READONLY))) return;
+    if(!ready||FAILED(lockResult))return;
     if (!g_NativeUi) {
         g_NativeUiHandle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr,
             PAGE_READWRITE, 0, DWORD(MappingBytes), MappingName);
@@ -144,21 +245,26 @@ void VideoCapture_CaptureNativeUi(IDirect3DDevice9* device, uint64_t sourceFrame
         g_NativeUi->producerEpoch = g_BlvrFrameDescriptor->producerEpoch;
         g_NativeUi->width = width; g_NativeUi->height = height;
         g_NativeUi->rowBytes = width * 4u;
-        g_NativeUi->tickMs = GetTickCount64();
-        g_NativeUi->sourceFrame = sourceFrame;
+        g_NativeUi->tickMs = ready->tick;
+        g_NativeUi->sourceFrame = ready->frame;
         g_NativeUi->contentSamples = 0;
-        g_NativeUi->flags = flags;
+        g_NativeUi->flags = ready->flags;
         auto* pixels = reinterpret_cast<uint8_t*>(g_NativeUi) + sizeof(Header);
+        {blvr_perf::Scope stage(blvr_perf::UiCopy);
         for (UINT y = 0; y < height; ++y)
             std::memcpy(pixels + size_t(y) * width * 4u,
                 static_cast<const uint8_t*>(locked.pBits) + size_t(y) * locked.Pitch, width * 4u);
+        }
+        {blvr_perf::Scope stage(blvr_perf::UiScan);
         for (UINT y = 0; y < height; y += 4)
             for (UINT x = 0; x < width; x += 4)
                 if (pixels[(size_t(y) * width + x) * 4u + 3u]) ++g_NativeUi->contentSamples;
+        }
         MemoryBarrier();
         InterlockedIncrement(&g_NativeUi->sequence);
     }
-    g_NativeUiReadback->UnlockRect();
+    {blvr_perf::Scope stage(blvr_perf::UiUnlock);ready->surface->UnlockRect();}
+    ready->pending=false;
 }
 
 static const int TARGET_FPS = 30;
@@ -520,6 +626,7 @@ void VideoCapture_Start(int width, int height) {
 }
 
 static void ReleaseStereoSurfaces() {
+    g_EyeTonemap.reset();
     if (g_StereoResolveSurface) {
         g_StereoResolveSurface->Release();
         g_StereoResolveSurface = nullptr;
@@ -590,6 +697,9 @@ bool VideoCapture_PresentMirror(IDirect3DDevice9* device) {
 }
 
 void VideoCapture_OnDeviceReset() {
+    g_GpuEyes.reset();
+    if(g_NativeUiPrevious){g_NativeUiPrevious->Release();g_NativeUiPrevious=nullptr;}
+    if(g_NativeUiDraw){g_NativeUiDraw->Release();g_NativeUiDraw=nullptr;}
     ReleaseMirrorSurfaces();
     ReleaseNativeUiSurfaces();
     ReleaseStereoSurfaces();
@@ -699,13 +809,136 @@ static const uint8_t* HalfToDisplayTable() {
     return values;
 }
 
+static bool FinishEyeReadback(IDirect3DDevice9* device,uint32_t eye,
+    uint64_t sourceFrameId,uint64_t poseSequence,int64_t renderedDisplayTime,
+    bool backbuffer,std::vector<uint8_t>* diagnosticPixels,
+    const D3DSURFACE_DESC& sourceDesc,uint32_t targetWidth,uint32_t targetHeight,
+    IDirect3DSurface9* readbackSource,IDirect3DSurface9* readbackSurface,bool gpuTonemapped) {
+    StereoEyeBuffer& output=g_StereoEyeBuffers[eye];
+    output.valid=false;
+    output.gpu=false;
+    HRESULT hr=S_OK;
+    { blvr_perf::Scope readbackCost(blvr_perf::Readback);
+      hr = device->GetRenderTargetData(readbackSource, readbackSurface); }
+    if (SUCCEEDED(hr) && !backbuffer && eye == 0)
+        CaptureMirrorCandidate(device, readbackSource, sourceFrameId);
+    if (FAILED(hr)) {
+        if (g_StereoCaptureFailureLogs++ < 6) {
+            Log("StereoCapture: eye=%u GetRenderTargetData failed hr=0x%08X",
+                eye, hr);
+        }
+        return false;
+    }
+
+    D3DLOCKED_RECT locked{};
+    const bool hdr = sourceDesc.Format == D3DFMT_A16B16G16R16F&&!gpuTonemapped;
+    const uint32_t sourcePixelBytes = hdr ? 8u : 4u;
+    { blvr_perf::Scope lockCost(blvr_perf::Readback);
+      hr = readbackSurface->LockRect(&locked, nullptr, D3DLOCK_READONLY); }
+    if (FAILED(hr) || !locked.pBits || locked.Pitch < static_cast<INT>(targetWidth * sourcePixelBytes)) {
+        if (SUCCEEDED(hr)) readbackSurface->UnlockRect();
+        if (g_StereoCaptureFailureLogs++ < 6) {
+            Log("StereoCapture: eye=%u readback lock failed hr=0x%08X pitch=%d expected=%u",
+                eye, hr, locked.Pitch, targetWidth * 4u);
+        }
+        return false;
+    }
+
+    blvr_perf::Scope convertCost(blvr_perf::Convert);
+    blvr_perf::Scope copyCost(blvr_perf::EyeCopy);
+    const size_t rowBytes = static_cast<size_t>(targetWidth) * BlvrFrameTransport::BytesPerPixel;
+    if(diagnosticPixels) {
+        diagnosticPixels->resize(rowBytes*targetHeight);
+        output.pixels={diagnosticPixels->data(),diagnosticPixels->size()};
+    } else if(eye==0) {
+        output.slot=(g_BlvrFrameSlot+1u)%BlvrFrameTransport::SlotCount;
+        output.transaction=++g_BlvrFrameTransaction;
+        g_StereoEyeBuffers[1].valid=false;
+        InterlockedExchange(&g_BlvrFrameCpu->slotSequence[output.slot],static_cast<LONG>(output.transaction*2u+1u));
+        MemoryBarrier();
+    } else {
+        const auto& first=g_StereoEyeBuffers[0];
+        if(!first.valid||first.sourceFrameId!=sourceFrameId||first.poseSequence!=poseSequence||
+           first.renderedDisplayTime!=renderedDisplayTime||first.width!=targetWidth||first.height!=targetHeight) {
+            readbackSurface->UnlockRect();return false;
+        }
+        output.slot=first.slot;output.transaction=first.transaction;
+    }
+    if(!diagnosticPixels)output.pixels={reinterpret_cast<uint8_t*>(g_BlvrFrameCpu)+sizeof(BlvrFrameTransport::CpuFrameMailbox)+
+        static_cast<size_t>(output.slot)*static_cast<size_t>(BlvrFrameTransport::SlotBytes)+
+        static_cast<size_t>(eye)*static_cast<size_t>(BlvrFrameTransport::EyeBytes),rowBytes*targetHeight};
+    const uint8_t* display = hdr ? HalfToDisplayTable() : nullptr;
+    if(!hdr && static_cast<size_t>(locked.Pitch)==rowBytes) {
+        memcpy(output.pixels.data(),locked.pBits,rowBytes*targetHeight);
+    } else for (uint32_t y = 0; y < targetHeight; ++y) {
+        uint8_t* dst = output.pixels.data() + static_cast<size_t>(y) * rowBytes;
+        const uint8_t* src = static_cast<const uint8_t*>(locked.pBits) + static_cast<size_t>(y) * locked.Pitch;
+        if (hdr) {
+            const uint16_t* half = reinterpret_cast<const uint16_t*>(src);
+            for (uint32_t x = 0; x < targetWidth; ++x) {
+                dst[x * 4u + 0u] = display[half[x * 4u + 2u]];
+                dst[x * 4u + 1u] = display[half[x * 4u + 1u]];
+                dst[x * 4u + 2u] = display[half[x * 4u + 0u]];
+                dst[x * 4u + 3u] = 255u;
+            }
+        } else {
+            memcpy(dst, src, rowBytes);
+        }
+    }
+    copyCost.stop();
+    {blvr_perf::Scope unlockCost(blvr_perf::ReadbackUnlock);readbackSurface->UnlockRect();}
+    convertCost.stop();
+
+    output.width = targetWidth;
+    output.height = targetHeight;
+    output.sourceFrameId = sourceFrameId;
+    output.poseSequence = poseSequence;
+    output.renderedDisplayTime = renderedDisplayTime;
+    output.valid = true;
+    if (!backbuffer && sourceFrameId == 120u) {
+        char dumpEnv[8] = {};
+        GetEnvironmentVariableA("BLVR_DUMP_EYES", dumpEnv, sizeof(dumpEnv));
+        if (dumpEnv[0] == '1') {
+            char path[MAX_PATH] = {};
+            sprintf_s(path, "D:\\code\\blvr\\artifacts\\world-%s.bmp", eye == 0 ? "left" : "right");
+            FILE* file = nullptr;
+            if (fopen_s(&file, path, "wb") == 0 && file) {
+                BITMAPFILEHEADER header{};
+                BITMAPINFOHEADER info{};
+                header.bfType = 0x4d42;
+                header.bfOffBits = sizeof(header) + sizeof(info);
+                header.bfSize = header.bfOffBits + static_cast<DWORD>(output.pixels.size());
+                info.biSize = sizeof(info);
+                info.biWidth = targetWidth;
+                info.biHeight = -static_cast<LONG>(targetHeight);
+                info.biPlanes = 1;
+                info.biBitCount = 32;
+                info.biCompression = BI_RGB;
+                fwrite(&header, sizeof(header), 1, file);
+                fwrite(&info, sizeof(info), 1, file);
+                fwrite(output.pixels.data(), output.pixels.size(), 1, file);
+                fclose(file);
+                Log("StereoCapture: diagnostic source saved %s", path);
+            }
+        }
+    }
+    if (g_StereoCaptureSuccessLogs++ < 6 || (!backbuffer && (sourceFrameId <= 3 || sourceFrameId % 300 == 0))) {
+        Log("StereoCapture: eye=%u sourceFrame=%llu pose=%llu displayTime=%lld size=%ux%u format=%u hdrFallback=%d captured",
+            eye, static_cast<unsigned long long>(sourceFrameId),
+            static_cast<unsigned long long>(poseSequence),
+            static_cast<long long>(renderedDisplayTime), targetWidth, targetHeight,
+            static_cast<unsigned>(sourceDesc.Format), hdr ? 1 : 0);
+    }
+    return true;
+}
+
 static bool CaptureEyeSource(
     IDirect3DDevice9* device,
     uint32_t eye,
     uint64_t sourceFrameId,
     uint64_t poseSequence,
     int64_t renderedDisplayTime,
-    bool backbuffer) {
+    bool backbuffer,std::vector<uint8_t>* diagnosticPixels=nullptr) {
     blvr_perf::Scope cost(eye==0?blvr_perf::LeftCapture:blvr_perf::RightCapture);
     if (eye >= BlvrFrameTransport::EyeCount || !device ||
         !g_BlvrFrameCpu || !g_BlvrFrameDescriptor || sourceFrameId == 0 ||
@@ -781,98 +1014,42 @@ static bool CaptureEyeSource(
         readbackSource = g_StereoScaledSurface;
     }
 
-    { blvr_perf::Scope readbackCost(blvr_perf::Readback);
-      hr = device->GetRenderTargetData(readbackSource, g_StereoReadbackSurface); }
-    if (SUCCEEDED(hr) && !backbuffer && eye == 0)
-        CaptureMirrorCandidate(device, readbackSource, sourceFrameId);
-    source->Release();
-    if (FAILED(hr)) {
-        if (g_StereoCaptureFailureLogs++ < 6) {
-            Log("StereoCapture: eye=%u GetRenderTargetData failed hr=0x%08X",
-                eye, hr);
+    IDirect3DSurface9* readbackSurface=g_StereoReadbackSurface;
+    bool gpuTonemapped=false;
+    if(sourceDesc.Format==D3DFMT_A16B16G16R16F) {
+        blvr_perf::Scope conversion(blvr_perf::Convert);
+        blvr_perf::Scope tonemapCost(blvr_perf::EyeTonemap);
+        if(auto* mapped=g_EyeTonemap.convert(device,readbackSource,targetWidth,targetHeight)) {
+            readbackSource=mapped;readbackSurface=g_EyeTonemap.readback();gpuTonemapped=true;
         }
-        return false;
     }
-
-    D3DLOCKED_RECT locked{};
-    const bool hdr = sourceDesc.Format == D3DFMT_A16B16G16R16F;
-    const uint32_t sourcePixelBytes = hdr ? 8u : 4u;
-    { blvr_perf::Scope lockCost(blvr_perf::Readback);
-      hr = g_StereoReadbackSurface->LockRect(&locked, nullptr, D3DLOCK_READONLY); }
-    if (FAILED(hr) || !locked.pBits || locked.Pitch < static_cast<INT>(targetWidth * sourcePixelBytes)) {
-        if (SUCCEEDED(hr)) g_StereoReadbackSurface->UnlockRect();
-        if (g_StereoCaptureFailureLogs++ < 6) {
-            Log("StereoCapture: eye=%u readback lock failed hr=0x%08X pitch=%d expected=%u",
-                eye, hr, locked.Pitch, targetWidth * 4u);
-        }
-        return false;
-    }
-
-    blvr_perf::Scope convertCost(blvr_perf::Convert);
-    const size_t rowBytes = static_cast<size_t>(targetWidth) * BlvrFrameTransport::BytesPerPixel;
-    output.pixels.resize(rowBytes * targetHeight);
-    const uint8_t* display = hdr ? HalfToDisplayTable() : nullptr;
-    if(!hdr && static_cast<size_t>(locked.Pitch)==rowBytes) {
-        memcpy(output.pixels.data(),locked.pBits,rowBytes*targetHeight);
-    } else for (uint32_t y = 0; y < targetHeight; ++y) {
-        uint8_t* dst = output.pixels.data() + static_cast<size_t>(y) * rowBytes;
-        const uint8_t* src = static_cast<const uint8_t*>(locked.pBits) + static_cast<size_t>(y) * locked.Pitch;
-        if (hdr) {
-            const uint16_t* half = reinterpret_cast<const uint16_t*>(src);
-            for (uint32_t x = 0; x < targetWidth; ++x) {
-                dst[x * 4u + 0u] = display[half[x * 4u + 2u]];
-                dst[x * 4u + 1u] = display[half[x * 4u + 1u]];
-                dst[x * 4u + 2u] = display[half[x * 4u + 0u]];
-                dst[x * 4u + 3u] = 255u;
-            }
+    static const bool directGpu=[] {char value[8]{};GetEnvironmentVariableA("BLVR_GPU_EYES",value,sizeof(value));return value[0]!='0';}();
+    if(directGpu&&!backbuffer&&!diagnosticPixels&&
+       (sourceDesc.Format!=D3DFMT_A16B16G16R16F||gpuTonemapped)&&g_GpuEyes.prepare(device,targetWidth,targetHeight)) {
+        blvr_perf::Scope gpuCost(blvr_perf::GpuTransfer);
+        bool complete=false;
+        if(eye==0) {
+            g_StereoEyeBuffers[1].valid=false;
+            output.transaction=++g_BlvrFrameTransaction;
+            complete=g_GpuEyes.begin(output.transaction,output.slot);
         } else {
-            memcpy(dst, src, rowBytes);
+            const auto& first=g_StereoEyeBuffers[0];
+            complete=first.valid&&first.gpu&&first.sourceFrameId==sourceFrameId&&first.poseSequence==poseSequence&&
+                first.renderedDisplayTime==renderedDisplayTime&&first.width==targetWidth&&first.height==targetHeight;
+            output.slot=first.slot;output.transaction=first.transaction;
         }
-    }
-    g_StereoReadbackSurface->UnlockRect();
-    convertCost.stop();
-
-    output.width = targetWidth;
-    output.height = targetHeight;
-    output.sourceFrameId = sourceFrameId;
-    output.poseSequence = poseSequence;
-    output.renderedDisplayTime = renderedDisplayTime;
-    output.valid = true;
-    if (!backbuffer && sourceFrameId == 120u) {
-        char dumpEnv[8] = {};
-        GetEnvironmentVariableA("BLVR_DUMP_EYES", dumpEnv, sizeof(dumpEnv));
-        if (dumpEnv[0] == '1') {
-            char path[MAX_PATH] = {};
-            sprintf_s(path, "D:\\code\\blvr\\artifacts\\world-%s.bmp", eye == 0 ? "left" : "right");
-            FILE* file = nullptr;
-            if (fopen_s(&file, path, "wb") == 0 && file) {
-                BITMAPFILEHEADER header{};
-                BITMAPINFOHEADER info{};
-                header.bfType = 0x4d42;
-                header.bfOffBits = sizeof(header) + sizeof(info);
-                header.bfSize = header.bfOffBits + static_cast<DWORD>(output.pixels.size());
-                info.biSize = sizeof(info);
-                info.biWidth = targetWidth;
-                info.biHeight = -static_cast<LONG>(targetHeight);
-                info.biPlanes = 1;
-                info.biBitCount = 32;
-                info.biCompression = BI_RGB;
-                fwrite(&header, sizeof(header), 1, file);
-                fwrite(&info, sizeof(info), 1, file);
-                fwrite(output.pixels.data(), output.pixels.size(), 1, file);
-                fclose(file);
-                Log("StereoCapture: diagnostic source saved %s", path);
-            }
+        if(complete)complete=g_GpuEyes.capture(readbackSource,eye);
+        if(complete) {
+            output.gpu=true;output.pixels={};output.width=targetWidth;output.height=targetHeight;
+            output.sourceFrameId=sourceFrameId;output.poseSequence=poseSequence;output.renderedDisplayTime=renderedDisplayTime;output.valid=true;
+            if(eye==0)CaptureMirrorCandidate(device,readbackSource,sourceFrameId);
         }
+        source->Release();return complete;
     }
-    if (g_StereoCaptureSuccessLogs++ < 6 || (!backbuffer && (sourceFrameId <= 3 || sourceFrameId % 300 == 0))) {
-        Log("StereoCapture: eye=%u sourceFrame=%llu pose=%llu displayTime=%lld size=%ux%u format=%u hdrFallback=%d captured",
-            eye, static_cast<unsigned long long>(sourceFrameId),
-            static_cast<unsigned long long>(poseSequence),
-            static_cast<long long>(renderedDisplayTime), targetWidth, targetHeight,
-            static_cast<unsigned>(sourceDesc.Format), hdr ? 1 : 0);
-    }
-    return true;
+    const bool captured=FinishEyeReadback(device,eye,sourceFrameId,poseSequence,renderedDisplayTime,
+        backbuffer,diagnosticPixels,sourceDesc,targetWidth,targetHeight,readbackSource,readbackSurface,gpuTonemapped);
+    source->Release();
+    return captured;
 }
 
 bool VideoCapture_CaptureStereoEye(
@@ -896,6 +1073,8 @@ static bool PublishEyePair(
         left.poseSequence != poseSequence || right.poseSequence != poseSequence ||
         left.renderedDisplayTime != renderedDisplayTime ||
         right.renderedDisplayTime != renderedDisplayTime ||
+        !left.transaction || left.transaction!=right.transaction || left.slot!=right.slot ||
+        left.gpu!=right.gpu ||
         left.width == 0 || left.height == 0 || left.width != right.width ||
         left.height != right.height) {
         return false;
@@ -907,7 +1086,7 @@ static bool PublishEyePair(
     const size_t frameBytes = rowBytes * height;
     if (width > BlvrFrameTransport::MaxWidth || height > BlvrFrameTransport::MaxHeight ||
         frameBytes > BlvrFrameTransport::EyeBytes ||
-        left.pixels.size() != frameBytes || right.pixels.size() != frameBytes) {
+        (!left.gpu&&(left.pixels.size() != frameBytes || right.pixels.size() != frameBytes))) {
         return false;
     }
 
@@ -918,7 +1097,7 @@ static bool PublishEyePair(
     constexpr uint32_t kSamplesX = 256u;
     constexpr uint32_t kSamplesY = 144u;
     const bool fullDiagnostic=(sourceFrameId%120u)==0;
-    for (uint32_t gy = 0; !uiQuad && gy < kSamplesY && (fullDiagnostic||changedSamples<16u); ++gy) {
+    for (uint32_t gy = 0; !left.gpu && !uiQuad && gy < kSamplesY && (fullDiagnostic||changedSamples<16u); ++gy) {
         const uint32_t y = std::min(height - 1u,
             static_cast<uint32_t>((static_cast<uint64_t>(gy) * height + height / 2u) / kSamplesY));
         for (uint32_t gx = 0; gx < kSamplesX && (fullDiagnostic||changedSamples<16u); ++gx) {
@@ -931,7 +1110,7 @@ static bool PublishEyePair(
             if (db + dg + dr >= 12) ++changedSamples;
         }
     }
-    if (!uiQuad && changedSamples < 16u) {
+    if (!left.gpu && !uiQuad && changedSamples < 16u) {
         if (g_StereoPairRejectLogs++ < 6u) {
             Log("StereoCapture: low-contrast eye pair sourceFrame=%llu changedSamples=%u/%u; preserving live render",
                 static_cast<unsigned long long>(sourceFrameId), changedSamples,
@@ -939,22 +1118,21 @@ static bool PublishEyePair(
         }
     }
 
-    const uint32_t slot = (g_BlvrFrameSlot + 1u) % BlvrFrameTransport::SlotCount;
-    const uint64_t transaction = ++g_BlvrFrameTransaction;
+    const uint32_t slot = left.slot;
+    const uint64_t transaction = left.transaction;
+    BlvrFrameTransport::FrameBridge gpuResources{};
+    if(left.gpu&&!g_GpuEyes.describe(gpuResources))return false;
+    if(!left.gpu) {
     auto* slotSequence = &g_BlvrFrameCpu->slotSequence[slot];
     InterlockedExchange(slotSequence, static_cast<LONG>(transaction * 2u + 1u));
     MemoryBarrier();
 
-    auto* slotPixels = reinterpret_cast<uint8_t*>(g_BlvrFrameCpu) +
-        sizeof(BlvrFrameTransport::CpuFrameMailbox) +
-        static_cast<size_t>(slot) * static_cast<size_t>(BlvrFrameTransport::SlotBytes);
-    auto* leftPixels = slotPixels;
-    auto* rightPixels = slotPixels + BlvrFrameTransport::EyeBytes;
-    memcpy(leftPixels,left.pixels.data(),frameBytes);
-    memcpy(rightPixels,right.pixels.data(),frameBytes);
+    // Capture already wrote both eyes directly into this reserved slot. Avoid
+    // another full stereo memcpy on the game thread before publishing it.
     g_BlvrFrameCpu->slotTransactionId[slot] = transaction;
     MemoryBarrier();
     InterlockedExchange(slotSequence, static_cast<LONG>(transaction * 2u + 2u));
+    }
 
     auto* descriptorSequence = &g_BlvrFrameDescriptor->publicationSequence;
     InterlockedExchange(descriptorSequence, static_cast<LONG>(transaction * 2u + 1u));
@@ -974,7 +1152,7 @@ static bool PublishEyePair(
     g_BlvrFrameDescriptor->renderedDisplayTime[0] = renderedDisplayTime;
     g_BlvrFrameDescriptor->renderedDisplayTime[1] = renderedDisplayTime;
     g_BlvrFrameDescriptor->flags = BlvrFrameTransport::Running |
-        BlvrFrameTransport::CpuBgraMailbox |
+        (left.gpu?BlvrFrameTransport::GpuD3D11NtHandles:BlvrFrameTransport::CpuBgraMailbox) |
         BlvrFrameTransport::SameSimulationTick |
         BlvrFrameTransport::PoseStamped;
     if (!uiQuad) {
@@ -989,6 +1167,18 @@ static bool PublishEyePair(
     g_BlvrFrameDescriptor->uiReasonFlags = uiQuad
         ? (CameraHook_IsCinematic() ? BlvrFrameTransport::UiReasonCinematic : 2u) : 0u;
     g_BlvrFrameDescriptor->slots[slot].transactionId = transaction;
+    if(left.gpu) {
+        g_BlvrFrameDescriptor->resourceSetId=gpuResources.resourceSetId;
+        g_BlvrFrameDescriptor->resourceGeneration=gpuResources.resourceGeneration;
+        g_BlvrFrameDescriptor->adapterLuid=gpuResources.adapterLuid;
+        g_BlvrFrameDescriptor->readyFenceHandle=gpuResources.readyFenceHandle;
+        g_BlvrFrameDescriptor->releaseFenceHandle=gpuResources.releaseFenceHandle;
+        for(unsigned s=0;s<BlvrFrameTransport::SlotCount;++s)g_BlvrFrameDescriptor->slots[s]=gpuResources.slots[s];
+    } else {
+        g_BlvrFrameDescriptor->resourceSetId=g_BlvrFrameDescriptor->producerEpoch ^ 0x424C56524652414Dull;
+        g_BlvrFrameDescriptor->resourceGeneration=1;
+        g_BlvrFrameDescriptor->adapterLuid=g_BlvrFrameDescriptor->readyFenceHandle=g_BlvrFrameDescriptor->releaseFenceHandle=0;
+    }
     g_BlvrFrameSlot = slot;
     MemoryBarrier();
     InterlockedExchange(descriptorSequence, static_cast<LONG>(transaction * 2u + 2u));
@@ -1019,11 +1209,16 @@ bool VideoCapture_PublishStereoPair(uint64_t sourceFrameId,
 }
 
 void VideoCapture_PublishUiFrame(IDirect3DDevice9* device, uint64_t sourceFrameId) {
+    // A host switching to a CPU loading/title frame may never acknowledge the
+    // last GPU slot. Start a new resource generation when world stereo resumes.
+    g_GpuEyes.reset();
     uint64_t poseSequence = 0;
     int64_t displayTime = 0;
     if (!XrHost::Get().GetRenderTrackingStamp(poseSequence, displayTime) ||
         !CaptureEyeSource(device, 0, sourceFrameId, poseSequence, displayTime, true)) return;
     g_StereoEyeBuffers[1] = g_StereoEyeBuffers[0];
+    g_StereoEyeBuffers[1].pixels.pointer+=BlvrFrameTransport::EyeBytes;
+    std::memcpy(g_StereoEyeBuffers[1].pixels.data(),g_StereoEyeBuffers[0].pixels.data(),g_StereoEyeBuffers[0].pixels.size());
     if (PublishEyePair(sourceFrameId, poseSequence, displayTime, true))
         g_MirrorPublishedFrame = 0; // Title/loading owns the desktop again.
 }
@@ -1035,17 +1230,20 @@ void VideoCapture_PollDiagnosticSnapshot(IDirect3DDevice9* device) {
     int64_t displayTime = 0;
     if (!XrHost::Get().GetRenderTrackingStamp(pose, displayTime)) return;
     StereoEyeBuffer saved = std::move(g_StereoEyeBuffers[0]);
-    const bool captured = CaptureEyeSource(device, 0, UINT64_MAX, pose, displayTime, true);
+    // A desktop diagnostic must not reserve or invalidate a stereo slot.
+    // Keep its one-off pixels outside the game's live publication buffers.
+    std::vector<uint8_t> pixels;
+    const bool captured = CaptureEyeSource(device, 0, UINT64_MAX, pose, displayTime, true,&pixels);
     StereoEyeBuffer output = std::move(g_StereoEyeBuffers[0]);
     g_StereoEyeBuffers[0] = std::move(saved);
-    if (!captured) return;
+    if (!captured||pixels.size()!=static_cast<size_t>(output.width)*output.height*4) return;
     FILE* file = nullptr;
     if (fopen_s(&file, "D:\\code\\blvr\\artifacts\\desktop-diagnostic.bmp", "wb") != 0 || !file) return;
     BITMAPFILEHEADER header{};
     BITMAPINFOHEADER info{};
     header.bfType = 0x4d42;
     header.bfOffBits = sizeof(header) + sizeof(info);
-    header.bfSize = header.bfOffBits + static_cast<DWORD>(output.pixels.size());
+    header.bfSize = header.bfOffBits + static_cast<DWORD>(pixels.size());
     info.biSize = sizeof(info);
     info.biWidth = output.width;
     info.biHeight = -static_cast<LONG>(output.height);
@@ -1053,7 +1251,7 @@ void VideoCapture_PollDiagnosticSnapshot(IDirect3DDevice9* device) {
     info.biBitCount = 32;
     fwrite(&header, sizeof(header), 1, file);
     fwrite(&info, sizeof(info), 1, file);
-    fwrite(output.pixels.data(), output.pixels.size(), 1, file);
+    fwrite(pixels.data(), pixels.size(), 1, file);
     fclose(file);
     Log("Diagnostic desktop backbuffer saved (not a compositor capture)");
 }

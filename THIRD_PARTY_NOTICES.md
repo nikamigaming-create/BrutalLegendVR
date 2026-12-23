@@ -11,6 +11,7 @@ original mod artwork. Room and tutorial-frame prompts are included in assets.
 | OpenXR loader / headers | Khronos OpenXR SDK 1.1.63, commit 3ed64d0f9bb680f24b80a085091e5c8fab38f7b7 | licenses/OpenXR.txt |
 | JsonCpp inside the OpenXR loader | SDK vendored sources | licenses/JsonCpp.txt |
 | DXVK x86 D3D9 backend | doitsujin/dxvk, official v3.0.2, unmodified | licenses/DXVK.txt |
+| Vulkan headers (build dependency) | Khronos Vulkan-Headers v1.3.290, unmodified subset | third_party/vulkan-headers/LICENSE.md and LICENSES/ |
 | Python | CPython 3.11.9 | licenses/Python.txt |
 | Python's bundled libraries | OpenSSL 3.0.13, libffi, Microsoft distributable runtime | licenses/OpenSSL.txt and licenses/Python.txt |
 | NumPy and vendored components | 2.4.6 | licenses/NumPy/ |

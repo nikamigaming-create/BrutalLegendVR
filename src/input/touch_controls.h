@@ -19,6 +19,7 @@ constexpr uint32_t HostConfirmMetadata = 1u<<22;
 constexpr uint32_t HostOpeningAxesMetadata = 1u<<21;
 constexpr uint32_t BuildRadialMetadata = 1u<<20;
 constexpr uint32_t GuitarFretMetadata = 1u<<19;
+constexpr uint32_t HostSayingsMetadata = 1u<<18;
 struct NativeControls {
     uint8_t buttons[NativeActionCount]{};
     uint8_t analog[2]{};
@@ -36,7 +37,7 @@ inline float ScopedInputStrength(const TouchControls& in,NativeAction action,boo
 }
 inline NativeControls MapTouch(const TouchControls& in,const ControlBindings& bindings=ActiveBindings()) {
     NativeControls out;
-    if(RecenterHeld(in,bindings))return out;
+    if(RecenterHeld(in,bindings)||in.hostSayings)return out;
     out.command=CommandHeld(in,bindings);
     const auto down=[&](NativeAction action){
         return ScopedActionDown(in,action,out.command,bindings);
@@ -66,7 +67,8 @@ inline NativeControls MapTouch(const TouchControls& in,const ControlBindings& bi
     }
     press(Target,out.targeting);press(RockStance,out.radial);
     if(in.hostConfirm&&normal) {press(UiA,true);press(Accept,true);}
-    press(RadialAccept,normal&&(down(RadialAccept)||TouchValue(in,bindings.soloAcceptAlternate)>.5f||in.hostAccept));
+    press(RadialAccept,normal&&(in.hostRadial?in.hostAccept:
+        (down(RadialAccept)||TouchValue(in,bindings.soloAcceptAlternate)>.5f||in.hostAccept)));
     const bool strum=normal&&in.soloNotes&&in.physical==2;
     const bool fretting=in.soloNotes&&TouchValue(in,bindings.soloFret)>.5f;
     const unsigned note=in.soloStrumNote>=1&&in.soloStrumNote<=3?in.soloStrumNote:down(SoloNote3)?3u:down(SoloNote2)?2u:1u;

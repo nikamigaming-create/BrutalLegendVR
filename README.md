@@ -59,6 +59,8 @@ Supported executable SHA-256:
 | Opening native carousel / vertical options | Left stick left/right / right stick up/down |
 | Back / evade / block | B |
 | Equip or stow axe / guitar | X / Y, on release |
+| Shoulder draw | Reach right hand to right shoulder for axe, left hand to left shoulder for guitar; squeeze and pull forward |
+| Shoulder stow | Return the equipped weapon's hand to its shoulder while gripping, then release |
 | Attack | Right trigger with a selected weapon, physical axe swing or guitar stroke |
 | Hold and slide guitar neck | Lighter left grip near the neck; slide the left controller along it |
 | Reposition guitar on body | Firm left grip while attached; move and rotate, then release to save placement |
@@ -66,11 +68,40 @@ Supported executable SHA-256:
 | Target | Left trigger |
 | Earthshaker | **Left grip + right grip together**; release before repeating |
 | Solo selection | Right stick click; right stick + A / right trigger, or touch the wedge |
+| Eddie sayings | Hold both stick clicks for 150 ms, release; right stick chooses, A / right trigger speaks, B / Menu cancels |
 | Timed solo notes | A / X / Y, or right-hand strokes on the beat |
 | Drive | Right grip + hand turn, or left stick; right trigger gas, left trigger brake |
 | Stage commands | Hold left grip + left stick click; right stick orders, hold A for build wheel, Y fly |
 | Held build wheel | Keep command + A held; right stick selects, right trigger recruits/upgrades the stage, left trigger requests unit research when available, X cancels a queued unit |
 | Pause / recenter | Left Menu / left Menu + right stick click |
+
+Shoulder entry, grabbing, drawing and stowing have distinct vibration cues and
+a short palm-mounted instruction. Release grip after tracking loss before
+trying another draw. Shoulder selection is disabled in cars and modal controls.
+Weapons still require their native campaign unlock; selection does not grant them.
+Physical axe attacks require a committed stroke and recovery, rather than a
+single fast sample. Native combat still determines hits and impact rumble.
+Physical guitar strokes trigger the game's own guitar attacks and timed solo
+notes. Their native action supplies the sound; BLVR adds no synthesized guitar
+layer. Picking strength affects vibration, not replacement audio.
+
+The sayings wheel uses eight original Eddie recordings imported from the owned
+English installation. It works in the opening room, gameplay, cars and cutscenes;
+while open it owns controller actions and axes. Release both opening clicks and
+the confirmation/cancel input before returning to gameplay. Let a line finish
+before selecting another. These controls follow the configured
+radial stick, radial accept, solo alternate and cancel bindings; the opening
+chord has separate `sayings_left` / `sayings_right` settings.
+On this development machine the local bank is already imported. To rebuild it:
+
+```powershell
+python scripts/import_eddie_sayings.py "D:/SteamLibrary/steamapps/common/BrutalLegend" --decoder "path/to/vgmstream-cli.exe"
+```
+
+The importer validates the owned wavebank index and captions before publishing
+`assets/sayings/sayings.tsv`; game audio stays local and is excluded from Git.
+The guitar wheel now requires a fresh confirmation and an intentional fingertip
+approach. Holding confirm cannot indefinitely extend a native accept pulse.
 
 The guitar stays at estimated chest height when selected. Head pitch and roll
 let you look down at it; large turns gradually reorient the chest estimate.
@@ -87,7 +118,7 @@ battle path, select **Multiplayer**, press A, use B to skip the stage tutorial
 if it appears, then select **AI Practice** with A. In its lobby, **left Menu**
 activates Start. Follow the current native labels if you have remapped controls.
 
-Run **Remap Controls.cmd** to edit all **51 native game actions + 20 VR
+Run **Remap Controls.cmd** to edit all **51 native game actions + 22 VR
 controls**. Search by action or input, select a row, and choose its input.
 Edits stay pending while you browse; **Save controls** applies them together.
 The editor shows what the selected action does and your current command and
@@ -119,7 +150,7 @@ See [complete controls](docs/VR_CONTROLS.md) and
 
 ![Default Touch controls](assets/ui/default-controls.png)
 
-Defaults are shown above; all 71 controls can be remapped live. Keep the full
+Defaults are shown above; all 73 controls can be remapped live. Keep the full
 command chord and A held while choosing and using the build wheel.
 
 ## Troubleshooting
@@ -162,6 +193,14 @@ Performance CSV and telemetry logging are opt-in. Set **BLVR_PERF=1** (or
 Telemetry, the per-launch input diagnostic log and each profiler file stop at
 32 MiB. Input diagnostics share the telemetry opt-in. Video recording also requires
 an explicit opt-in, including simulator sessions.
+
+Analyze host timings with `scripts/analyze_frame_perf.py <csv-or-csv.gz>`.
+Use `--mode 1 --activity 1` for matched on-foot frames or `--activity 2` for
+driving, and set `--refresh-hz` to the tested headset rate. Activity 0 means
+unknown; legacy files and native game timing rows are not classified as driving.
+The report includes p95/p99, budget overruns and consecutive overrun counts.
+Record visuals separately when recording changes frame time. These summaries
+do not certify whole-game performance; see [current validation](docs/PHYSICAL_FEEDBACK_2026-10-24.md).
 
 The native pause row is fully framed in both simulator eyes at a neutral palm
 pose after the popup-placement fix. Its labels are small in the 640-pixel-per-eye

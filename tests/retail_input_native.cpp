@@ -532,6 +532,20 @@ int wmain(int argc, wchar_t** argv) {
     step();
     for(unsigned action=0;action<NativeActionCount;++action)
         Check(!state[0x172+action],"all native actions release when XR controls return to neutral");
+    {
+        const auto saved=sample;
+        sample.controllers[0].thumbstickX=sample.controllers[0].thumbstickY=.9f;
+        sample.controllers[1].thumbstickX=sample.controllers[1].thumbstickY=.9f;
+        sample.controllers[0].buttons=sample.controllers[1].buttons=PrimaryClick|SecondaryClick|ThumbstickPressed;
+        sample.controllers[0].trigger=sample.controllers[1].trigger=1;
+        sample.controllers[1].activeFlags|=HostSayingsMetadata|DrivingMetadata|WheelSteeringMetadata|HostOpeningAxesMetadata;
+        const float wheel=.7f;std::memcpy(&sample.controllers[0].reserved[0],&wheel,sizeof(wheel));
+        sample.controllers[0].reserved[1]=PackRadialAxes(.9f,.9f);
+        step();
+        for(const auto& axis:raw.axes)Check(axis[0]==0&&axis[1]==0,"sayings wheel leaks native menu, steering or movement axis");
+        for(unsigned action=0;action<NativeActionCount;++action)Check(!state[0x172+action],"sayings wheel leaks native button");
+        sample=saved;step();
+    }
     // Exercise the actual gameplay caller, including its native controller
     // selection and scripted-input lock. Only the physical-device builder is
     // stubbed; desktop input is deliberately absent from this process.

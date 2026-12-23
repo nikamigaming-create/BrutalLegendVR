@@ -29,11 +29,23 @@ int main() {
             "earthshaker_left=x\nearthshaker_right=y\nequip_axe=a\nequip_guitar=b\n"
             "movement_stick=right\nturn_stick=left\nradial_stick=left\nopening_menu_stick=left\n"
             "recenter_modifier=x\nrecenter_click=b\nwheel_grip=a\ncommand_boost=x\nsupport_left=left_trigger\nsupport_right=right_trigger\n"
-            "solo_fret=right_grip\nsolo_accept_alternate=none\nbuild_research_alternate=y\nopening_confirm_alternate=x\n"
+            "solo_fret=right_grip\nsolo_accept_alternate=none\nbuild_research_alternate=y\nopening_confirm_alternate=x\nsayings_left=x\nsayings_right=y\n"
             "[actions]\nAxe=left_trigger\nGuitar=left_trigger\nAccept=x\nOrderCharge=command+a\n";
     }
     ControlBindings b{};std::string error;Check(LoadControlBindings(path,b,error),"load custom VR controls and command scope");
     Check(b.buildResearchAlternate==TI::Y,"load separately remapped build research alternate");
+    Check(b.sayingsLeft==TI::X&&b.sayingsRight==TI::Y,"load sayings chord remaps");
+    auto sayingsSignature=b;sayingsSignature.sayingsLeft=TI::A;
+    Check(ControlsSignature(sayingsSignature)!=ControlsSignature(b),"sayings chord participates in live layout signature");
+    for(bool driving:{false,true}) {
+        TouchControls modal{};modal.hostSayings=true;modal.driving=driving;
+        modal.a=modal.b=modal.x=modal.y=modal.leftClick=modal.rightClick=modal.menu=true;
+        modal.lt=modal.rt=modal.lg=modal.rg=modal.lx=modal.ly=modal.rx=modal.ry=1;
+        modal.rigMetadata=true;modal.weapon=1;modal.physical=1;
+        const auto output=MapTouch(modal,DefaultBindings);
+        for(auto button:output.buttons)Check(!button,"sayings modal leaks native action");
+        for(auto analog:output.analog)Check(!analog,"sayings modal leaks vehicle throttle or brake");
+    }
     auto signatureChange=b;signatureChange.buildResearchAlternate=TI::B;
     Check(ControlsSignature(signatureChange)!=ControlsSignature(b),"research alternate participates in the live layout signature");
     TouchControls touch{};touch.rg=1;touch.rightClick=true;touch.a=true;

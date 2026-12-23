@@ -6,7 +6,7 @@ import re
 import struct
 import zipfile
 
-RETAIL = {'.rigcache', '.actionclip', '.mesh', '.rig', '.texture', '.material', '.dds',
+RETAIL = {'.rigcache', '.capcache', '.actionclip', '.mesh', '.rig', '.texture', '.material', '.dds',
           '.rgba', '.bik', '.sav', '.~h', '.~p', '.pak', '.pack', '.pdb', '.lua',
           '.mp4', '.avi', '.mov', '.mkv', '.webm', '.wav', '.mp3', '.ogg', '.flac',
           '.ppm', '.jpg', '.jpeg', '.webp', '.log', '.csv', '.json', '.jsonl'}

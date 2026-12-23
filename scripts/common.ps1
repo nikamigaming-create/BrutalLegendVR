@@ -63,7 +63,6 @@ function Set-BlvrPreferences($Settings) {
         guitar_distance_cm=@('BLVR_GUITAR_DISTANCE_CM',38,20,70)
         guitar_angle_degrees=@('BLVR_GUITAR_ANGLE',35,0,70)
         guitar_face_degrees=@('BLVR_GUITAR_FACE_ANGLE',50,0,80)
-        guitar_volume=@('BLVR_GUITAR_VOLUME',65,0,100)
     }
     foreach ($key in $preferences.Keys) {
         $rule=$preferences[$key]; $number=[int]$rule[1]; $candidate=0

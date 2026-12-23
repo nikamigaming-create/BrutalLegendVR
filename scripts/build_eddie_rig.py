@@ -86,6 +86,7 @@ def mesh(path):
         fmt, nv, ni = sub['fmt'], sub['vertices'], sub['indices']
         stride = 48 if fmt == 4 else 40
         raw = np.frombuffer(data[at:at+nv*stride], dtype=np.uint8).reshape(nv, stride)
+        sub['raw_vertices'] = raw.tobytes()
         at += nv*stride
         position_at, normal_at, uv_at = (8, 24, 16) if fmt == 4 else (0, 8, 24)
         def half(offset, n):
@@ -104,6 +105,7 @@ def mesh(path):
             sub['joints'] = np.zeros((nv, 4), dtype='<u4')
             sub['weights'] = np.tile([1., 0., 0., 0.], (nv, 1)).astype('<f4')
         indices = np.frombuffer(data[at:at+ni*2], dtype='<u2').astype('<u4')
+        sub['raw_indices'] = data[at:at+ni*2]
         at += ni*2
         assert np.all(indices < nv)
         if sub['topology'] == 2:

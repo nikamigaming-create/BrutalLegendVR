@@ -8,9 +8,9 @@
 namespace BLVR {
 // Private, opt-in inspection of shaders from the user's running installation.
 // No bytecode or disassembly is part of the mod's shipped assets.
-template<class Shader> void DumpShader(Shader* shader,const char* stage) {
+template<class Shader> void DumpShader(Shader* shader,const char* stage,const char* environment="BLVR_SHADER_DUMP_DIR") {
     char directory[MAX_PATH]{};
-    if(!shader||!GetEnvironmentVariableA("BLVR_SHADER_DUMP_DIR",directory,sizeof(directory)))return;
+    if(!shader||!GetEnvironmentVariableA(environment,directory,sizeof(directory)))return;
     UINT bytes=0;
     if(FAILED(shader->GetFunction(nullptr,&bytes))||!bytes||bytes>1024*1024)return;
     std::vector<uint8_t> code(bytes);
