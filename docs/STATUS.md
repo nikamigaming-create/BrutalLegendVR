@@ -49,8 +49,8 @@ stationary-platform check kept the flame visuals attached through lean ±12 cm,
 yaw ±20° and pitch +15°. These are bounded simulator results: light pools,
 shadows, height dependence and physical headset behavior remain unverified.
 Native emitter attachment to tracked weapons remains unresolved; the experimental
-weapon-ribbon root correction remains off by default and has not passed visual
-acceptance. Physical readability, complete RTS stage battles and
+weapon-ribbon root correction is on by default since 23 December 2026 (`blade_trails`
+turns it off) but has not passed visual acceptance. Physical readability, complete RTS stage battles and
 the full campaign remain unverified. Those Walker/flame checks used host SHA-256
 prefix `a41ea8c6` and hook prefix `fff4f493`.
 The released host/hook (`3d6db8cc` / `72d34487`) passes the host/native fixtures

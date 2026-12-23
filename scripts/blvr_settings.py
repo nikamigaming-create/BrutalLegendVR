@@ -9,11 +9,13 @@ DEFAULTS = {
     'edge_aa': True, 'telemetry': False, 'performance_logging': False,
     'guitar_height_cm': 53, 'guitar_distance_cm': 38,
     'guitar_angle_degrees': 35, 'guitar_face_degrees': 50,
+    'axe_weight_percent': 60, 'blade_trails': True, 'button_attack_animation': False,
 }
 LIMITS = {
     'render_resolution': (720, 2048), 'frame_limit_fps': (45, 144),
     'guitar_height_cm': (25, 85), 'guitar_distance_cm': (20, 70),
     'guitar_angle_degrees': (0, 70), 'guitar_face_degrees': (0, 80),
+    'axe_weight_percent': (0, 100),
 }
 
 
@@ -31,7 +33,7 @@ def load(root):
         value = result[key]
         if type(value) is not int or not minimum <= value <= maximum:
             result[key] = DEFAULTS[key]
-    for key in ('edge_aa', 'telemetry', 'performance_logging'):
+    for key in ('edge_aa', 'telemetry', 'performance_logging', 'blade_trails', 'button_attack_animation'):
         if type(result[key]) is not bool:
             result[key] = DEFAULTS[key]
     if not isinstance(result['runtime_json'], str):

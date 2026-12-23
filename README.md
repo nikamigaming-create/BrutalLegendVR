@@ -79,8 +79,10 @@ Shoulder entry, grabbing, drawing and stowing have distinct vibration cues and
 a short palm-mounted instruction. Release grip after tracking loss before
 trying another draw. Shoulder selection is disabled in cars and modal controls.
 Weapons still require their native campaign unlock; selection does not grant them.
-Physical axe attacks require a committed stroke and recovery, rather than a
-single fast sample. Native combat still determines hits and impact rumble.
+Physical axe attacks need a real stroke from the arm; wrist flicks, wind-ups and
+slow waving do not count. Blows chain when you reverse, without a pause. The axe
+has adjustable weight and holds briefly on contact. Native combat still
+determines hits, damage and impact rumble.
 Physical guitar strokes trigger the game's own guitar attacks and timed solo
 notes. Their native action supplies the sound; BLVR adds no synthesized guitar
 layer. Picking strength affects vibration, not replacement audio.

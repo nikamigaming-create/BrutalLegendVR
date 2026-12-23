@@ -31,6 +31,10 @@ public:
     unsigned fretNote() const; // 1/2/3 native note, latched through a stroke
     unsigned shoulderCue(unsigned hand) const;
     float strokeStrength() const;
+    float swingPower() const; // 0..1, speed of the stroke that last struck
+    bool axeAttackStarted() const; // this update began a swing or button attack
+    bool twoHanded() const;
+    void axeImpact(float strength); // hold the blade briefly in what it hit
     unsigned placementEvent() const; // 1 saved, 2 failed; zero when no placement commit
     bool exportRig(blvr_xr_bridge::RigFrame&) const;
     bool exportUiMounts(UiMounts&, bool openingRoom = false) const;

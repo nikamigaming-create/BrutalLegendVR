@@ -49,6 +49,19 @@ class SettingsTest(unittest.TestCase):
             self.assertEqual(saved['game_dir'],'owned game');self.assertEqual(saved['custom'],'preserved')
             self.assertEqual(settings.load(root)['guitar_height_cm'],60)
 
+    def test_combat_feel_preferences_save_and_repair(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            (root/'settings.json').write_text(json.dumps({'axe_weight_percent':101,'blade_trails':0,'button_attack_animation':'yes'}))
+            loaded=settings.load(root)
+            self.assertEqual((loaded['axe_weight_percent'],loaded['blade_trails'],loaded['button_attack_animation']),(60,True,False))
+            settings.save(root,{**loaded,'axe_weight_percent':'0','blade_trails':False,'button_attack_animation':True})
+            loaded=settings.load(root)
+            self.assertEqual((loaded['axe_weight_percent'],loaded['blade_trails'],loaded['button_attack_animation']),(0,False,True))
+            for key,value in [('axe_weight_percent',101),('blade_trails','false'),('button_attack_animation',1)]:
+                with self.subTest(key=key),self.assertRaises(ValueError):
+                    settings.save(root,{key:value})
+
     def test_invalid_preferences_or_failed_write_preserve_last_working_settings(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);settings.save(root,settings.DEFAULTS)

@@ -63,6 +63,7 @@ function Set-BlvrPreferences($Settings) {
         guitar_distance_cm=@('BLVR_GUITAR_DISTANCE_CM',38,20,70)
         guitar_angle_degrees=@('BLVR_GUITAR_ANGLE',35,0,70)
         guitar_face_degrees=@('BLVR_GUITAR_FACE_ANGLE',50,0,80)
+        axe_weight_percent=@('BLVR_AXE_WEIGHT',60,0,100)
     }
     foreach ($key in $preferences.Keys) {
         $rule=$preferences[$key]; $number=[int]$rule[1]; $candidate=0
@@ -71,6 +72,8 @@ function Set-BlvrPreferences($Settings) {
     }
     $env:BLVR_RENDER_HEIGHT=$env:BLVR_RENDER_WIDTH
     $env:BLVR_EDGE_AA=if ($Settings -and $Settings.edge_aa -eq $false) { '0' } else { '1' }
+    $env:BLVR_TRACKED_EFFECT_BIRTH=if ($Settings -and $Settings.blade_trails -eq $false) { '0' } else { '1' }
+    $env:BLVR_BUTTON_ATTACK_ANIMATION=if ($Settings -and $Settings.button_attack_animation -eq $true) { '1' } else { '0' }
     $env:BLVR_TELEMETRY=if ($Settings -and $Settings.telemetry -eq $true) { '1' } else { '0' }
     $env:BLVR_PERF=if ($Settings -and $Settings.performance_logging -eq $true) { '1' } else { '0' }
     if ($env:BLVR_TELEMETRY -eq '1' -or $env:BLVR_PERF -eq '1') {

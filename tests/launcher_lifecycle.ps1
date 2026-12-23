@@ -70,7 +70,7 @@ class FixtureProgram {
     Copy-Item -LiteralPath (Join-Path $fixture 'tools\blvr_xr_host.exe') -Destination (Join-Path $fixture 'tools\blvr_setup.exe')
     Copy-Item -LiteralPath (Join-Path $fixture 'tools\blvr_xr_host.exe') -Destination (Join-Path $fixture 'game\BrutalLegend.exe')
     foreach ($name in 'iron-medallion.png','basalt.png') { [IO.File]::WriteAllText((Join-Path $fixture ('assets\room\'+$name)),'fixture') }
-    [IO.File]::WriteAllText((Join-Path $fixture 'artifacts\eddie-rig\eddie.rigcache'),'fixture')
+    foreach ($name in 'eddie.rigcache','first-person.capcache') { [IO.File]::WriteAllText((Join-Path $fixture ('artifacts\eddie-rig\'+$name)),'fixture') }
     [IO.File]::WriteAllText((Join-Path $fixture 'runtime.json'),'{}')
     [IO.File]::WriteAllText((Join-Path $fixture 'settings.json'),(@{game_dir=(Join-Path $fixture 'game')} | ConvertTo-Json))
     $output=Encoded '[Console]::Out.WriteLine("output");[Console]::Error.WriteLine("error");exit 7'

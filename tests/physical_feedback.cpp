@@ -1,4 +1,5 @@
 #include "../src/openxr_host/physical_feedback.h"
+#include "../src/openxr_host/axe_weight.h"
 #include "../src/openxr_host/sayings_wheel.h"
 #include <iostream>
 #include <stdexcept>
@@ -74,21 +75,99 @@ int main() {
             check(grab.update(-x,-.16f,.08f,1,true,true,hand,0)==0,"opposite shoulder equips");
             check(step(NAN,1)==0&&!grab.ready,"invalid shoulder coordinate survives");
         }
-        for(float dt:{1.f/72,1.f/90,1.f/120}) {
-            WeightedSwing swing;
-            for(int i=0;i<10;++i)check(!swing.update(0,dt),"rest attacks");
-            check(!swing.update(.025f,dt),"small wrist flick attacks");
-            bool struck=false;
-            for(int i=0;i<5;++i)struck=swing.update(.04f,dt)||struck;
-            check(struck,"committed arc does not attack");
-            for(int i=0;i<20;++i)check(!swing.update(.04f,dt),"swing repeats without recovery");
-            for(int i=0;i<10;++i)swing.update(0,dt);
-            check(!swing.update(.3f,dt)&&!swing.armed,"tracking jump attacks");
-            check(!swing.update(.1f,.2f),"long frame attacks");
-            for(int i=0;i<10;++i)swing.update(0,dt);
-            for(int i=0;i<45;++i)check(!swing.update(dt*.8f,dt),"slow movement attacks");
-            check(!swing.update(.04f,dt),"old travel contributes to a later flick");
+        for(float rate:{45.f,72.f,90.f,120.f}) {
+            // Handle and blade tip as points on one lever, eased like an arm.
+            const float dt=1/rate;
+            struct Lever {
+                AxeSwing swing;float dt,hand,tip;bool overhead;int strikes=0;
+                void place(float degrees,float radius,float (&p)[3]) const {
+                    const float a=degrees*3.14159265f/180;
+                    p[0]=overhead?0:radius*std::sin(a);p[1]=overhead?radius*std::sin(a):0;p[2]=-radius*std::cos(a);
+                }
+                void move(float from,float to,float seconds) {
+                    const int steps=(std::max)(1,static_cast<int>(seconds/dt+.5f));
+                    float lastHand[3],lastTip[3];place(from,hand,lastHand);place(from,tip,lastTip);
+                    for(int i=1;i<=steps;++i) {
+                        const float u=static_cast<float>(i)/static_cast<float>(steps),angle=from+(to-from)*u*u*(3-2*u);
+                        float h[3],t[3],dh[3],d[3];place(angle,hand,h);place(angle,tip,t);
+                        for(int k=0;k<3;++k){dh[k]=h[k]-lastHand[k];d[k]=t[k]-lastTip[k];lastHand[k]=h[k];lastTip[k]=t[k];}
+                        if(swing.update(d,dh,dt))++strikes;
+                    }
+                }
+                void rest(float seconds){const float zero[3]{};for(int i=0;i<static_cast<int>(seconds/dt+.5f);++i)if(swing.update(zero,zero,dt))++strikes;}
+            };
+            for(bool overhead:{false,true})for(float flick:{8.f,15.f,30.f,45.f}) {
+                Lever wrist{{},dt,.07f,1.35f,overhead};wrist.rest(.2f);wrist.move(20,20-flick,.12f);wrist.rest(.2f);
+                check(!wrist.strikes,"wrist flick attacks");
+            }
+            for(float seconds:{.20f,.25f,.35f,.45f,.60f}) {
+                Lever forehand{{},dt,.5f,1.78f,false};forehand.rest(.1f);forehand.move(70,-60,seconds);forehand.rest(.2f);
+                check(forehand.strikes==1,"committed forehand must strike exactly once");
+                Lever sweep{{},dt,.5f,1.78f,false};sweep.move(85,-95,seconds);sweep.rest(.2f);
+                check(sweep.strikes==1,"a full sweep must strike exactly once");
+                Lever compact{{},dt,.35f,1.63f,false};compact.move(35,-35,seconds*.6f);
+                check(compact.strikes==1,"compact seated swing does not strike");
+                Lever uppercut{{},dt,.5f,1.78f,true};uppercut.move(-75,40,seconds);
+                check(uppercut.strikes==1,"uppercut does not strike");
+            }
+            for(float pause:{0.f,.02f,.05f,.15f})for(float seconds:{.30f,.40f}) {
+                Lever chain{{},dt,.5f,1.78f,false};
+                for(int i=0;i<4;++i){chain.move(i%2?-60.f:70.f,i%2?70.f:-60.f,seconds);chain.rest(pause);}
+                check(chain.strikes==4,"chained blows are dropped or doubled");
+            }
+            Lever chop{{},dt,.5f,1.78f,true};chop.move(-15,100,.35f);
+            check(!chop.strikes,"overhead wind-up attacks");
+            chop.move(100,-20,.30f);check(chop.strikes==1,"overhead chop after a wind-up does not strike once");
+            chop.rest(.1f);chop.move(-20,45,.5f);check(chop.strikes==1,"returning to guard attacks");
+            Lever idle{{},dt,.5f,1.78f,false};
+            for(int i=0;i<6;++i){idle.move(-35,35,1.f);idle.move(35,-35,1.f);}
+            check(!idle.strikes,"slowly waving the axe attacks");
+            AxeSwing bad;const float jump[3]{0,0,-45*dt},step[3]{0,0,-10*dt};
+            check(!bad.update(step,step,dt)&&bad.active&&!bad.update(jump,jump,dt)&&!bad.active,"tracking jump attacks");
+            check(!bad.update(step,step,.2f)&&!bad.active,"long frame attacks");
+            const float invalid[3]{NAN,0,0};check(!bad.update(invalid,step,dt)&&!bad.active,"invalid motion survives");
+            Lever soft{{},dt,.5f,1.78f,false},hard{{},dt,.5f,1.78f,false};
+            soft.move(70,-60,.60f);hard.move(70,-60,.20f);
+            check(hard.swing.power>soft.swing.power&&hard.swing.power<=1&&soft.swing.power>=0,"harder swing is not stronger");
+
+            // Heft: bounded, never overshooting, exact at rest, and optional.
+            using namespace DirectX;
+            const auto poseAt=[](float degrees,float x) {
+                blvr_xr_bridge::Pose p{};XMFLOAT4 q;XMStoreFloat4(&q,XMQuaternionRotationAxis(XMVectorSet(0,1,0,0),degrees*XM_PI/180));
+                p.orientation[0]=q.x;p.orientation[1]=q.y;p.orientation[2]=q.z;p.orientation[3]=q.w;p.position[0]=x;return p;
+            };
+            const auto yaw=[](const blvr_xr_bridge::Pose& p){return 2*std::atan2(p.orientation[1],p.orientation[3])*180/XM_PI;};
+            const auto worstLag=[&](bool both,bool struck) {
+                AxeWeight weight;float worst=0;auto p=poseAt(0,0);weight.apply(p,dt,1,both);
+                for(float t=0;t<.30f;t+=dt) {
+                    if(struck&&t>.14f&&t<.14f+dt)weight.impact(1);
+                    const float target=t*400;p=poseAt(target,t);weight.apply(p,dt,1,both);
+                    const float lag=target-yaw(p);check(lag>-.05f&&t-p.position[0]>-.0005f,"axe overshoots the hand");
+                    worst=(std::max)(worst,lag);
+                }
+                float previous=1000;
+                for(float t=0;t<.6f;t+=dt) {
+                    p=poseAt(120,.3f);weight.apply(p,dt,1,both);const float left=std::fabs(120-yaw(p));
+                    check(left<=previous+.05f,"axe wobbles while settling");previous=left;
+                }
+                check(previous<.1f&&std::fabs(p.position[0]-.3f)<.0005f,"axe never settles on the hand");
+                return worst;
+            };
+            const float one=worstLag(false,false),two=worstLag(true,false),hit=worstLag(false,true);
+            check(one>5&&one<=AxeWeight::MaxAngle*180/XM_PI+.1f,"one-handed heft is absent or unbounded");
+            check(two<one*.7f,"second hand does not steady the axe");
+            check(hit>one+3&&hit<=AxeWeight::StopAngle*180/XM_PI+.1f,"impact does not hold the axe or is unbounded");
+            AxeWeight off;auto exact=poseAt(0,0);off.apply(exact,dt,0,false);exact=poseAt(50,.1f);off.impact(1);off.apply(exact,dt,0,false);
+            check(std::fabs(yaw(exact)-50)<.01f&&exact.position[0]==.1f,"zero weight still lags");
+            AxeWeight moved;auto far=poseAt(0,0);moved.apply(far,dt,1,false);far=poseAt(90,2);moved.apply(far,dt,1,false);
+            check(std::fabs(yaw(far)-90)<.01f&&far.position[0]==2,"recentre drags the axe across the room");
         }
+        ImpactListener contact;
+        check(contact.update(.8f,1000)==0,"unrelated rumble is an impact");
+        contact.update(0,1010);contact.attacked(1020);
+        check(contact.update(.6f,1200)>.5f&&contact.update(.6f,1210)==0,"landed blow is missed or repeats");
+        contact.update(0,1220);check(contact.update(.6f,1230)==0,"one attack lands twice");
+        contact.update(0,1240);contact.attacked(1250);check(contact.update(.6f,1950)==0,"late rumble is an impact");
         FeedbackPulse pulse;pulse.trigger(.8f,100,100);
         check(pulse.sample(99)==0&&pulse.sample(100)==.8f,"haptic start");
         check(pulse.sample(150)>.2f&&pulse.sample(150)<.8f,"haptic decay");

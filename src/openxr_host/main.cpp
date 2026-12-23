@@ -1883,6 +1883,7 @@ private:
         const bool active =
             command.active
             && sessionState_ == XR_SESSION_STATE_FOCUSED;
+        nativeRumble_ = active ? (std::max)(command.leftAmplitude,command.rightAmplitude) : 0.f;
         const std::array<float, EyeCount> amplitudes {
             focused&&hapticTracked_[0] ? (std::max)(active?command.leftAmplitude:0.f,localHaptics_[0].sample(now)) : 0.f,
             focused&&hapticTracked_[1] ? (std::max)(active?command.rightAmplitude:0.f,localHaptics_[1].sample(now)) : 0.f
@@ -2139,11 +2140,24 @@ private:
             }
             static unsigned previousPhysicalAction=0;
             if(physicalAction&&!previousPhysicalAction) {
-                localHaptics_[1].trigger(physicalAction==1?.42f:.25f+.4f*eddieLobby_.strokeStrength(),tick,physicalAction==1?85:38);
+                if(physicalAction==1) {
+                    const float power=eddieLobby_.swingPower();
+                    const uint64_t length=60+static_cast<uint64_t>(50*power);
+                    localHaptics_[1].trigger(.35f+.40f*power,tick,length);
+                    if(eddieLobby_.twoHanded())localHaptics_[0].trigger(.28f+.32f*power,tick,length);
+                } else localHaptics_[1].trigger(.25f+.4f*eddieLobby_.strokeStrength(),tick,38);
                 if(physicalAction==2&&eddieLobby_.fretting())localHaptics_[0].trigger(.16f,tick,45);
                 logger_.write(physicalAction==2?"XRHost: right picking hand crossed guitar strings":"XRHost: right hand swung axe");
             }
             previousPhysicalAction=physicalAction;
+            // Contact: the game answers a landed blow with its own rumble.
+            if(eddieLobby_.axeAttackStarted())impactListener_.attacked(tick);
+            const float landed=impactListener_.update(nativeRumble_,tick);
+            if(landed>0&&weapon==1) {
+                eddieLobby_.axeImpact(landed);
+                localHaptics_[1].trigger(.70f+.30f*landed,tick,95);
+                if(eddieLobby_.twoHanded())localHaptics_[0].trigger(.60f+.30f*landed,tick,95);
+            }
             // Keep the original triggers: they are also targeting, vehicle
             // throttle/brake and co-op attacks. Both grips own Earthshaker.
             frame.controllers[1].activeFlags|=BLVR::RigActionMetadata;
@@ -3320,6 +3334,8 @@ private:
     bool physicalCueWasVisible_=false;
     uint64_t physicalCueUntil_=0;
     std::array<blvr_xr_host::FeedbackPulse,2> localHaptics_{};
+    blvr_xr_host::ImpactListener impactListener_{};
+    float nativeRumble_=0;
     uint64_t lastHapticRefresh_=0;
     std::array<bool,2> hapticTracked_{};
     blvr_xr_host::PoseBridgePublisher poseBridge_;

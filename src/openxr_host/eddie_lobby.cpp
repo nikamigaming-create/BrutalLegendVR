@@ -1,5 +1,6 @@
 #include "eddie_lobby.h"
 #include "physical_feedback.h"
+#include "axe_weight.h"
 #include "roadie_room.h"
 #include "../bridge/eddie_dimensions.h"
 #include "../bridge/native_hand_bridge.h"
@@ -270,7 +271,14 @@ struct EddieLobby::Impl {
     uint64_t sourceControlsSignature=0;
     XMFLOAT3 supportPoint{},lastAxeTip{},lastStrum{},lastPickingHand{};
     bool motionValid=false;
-    WeightedSwing weightedSwing;
+    AxeSwing axeSwing;
+    AxeWeight axeWeight,supportWeight;
+    float axeWeightAmount=preference("BLVR_AXE_WEIGHT",60,0,100)*.01f;
+    // Off: a button attack never takes the player's own arms away. On: play
+    // the game's authored third-person arm motion for the length of the attack.
+    bool authoredArms=preference("BLVR_BUTTON_ATTACK_ANIMATION",0,0,1)>.5f;
+    bool axeAttackStarted=false;
+    void resetAxe(){axeSwing.reset();axeWeight.reset();supportWeight.reset();}
     ShoulderGrab shoulders[2];
     unsigned shoulderCue[2]{};
     float strokeStrength=.5f;
@@ -644,14 +652,14 @@ struct EddieLobby::Impl {
     void update(const blvr_xr_bridge::PoseBridge& input,float dt,bool openingRoom,uint32_t nativeSolo,bool nativeDriving,
         const BLVR::ControlBindings& bindings) {
         opening=openingRoom;
-        placementEvent=0;shoulderCue[0]=shoulderCue[1]=0;
+        placementEvent=0;shoulderCue[0]=shoulderCue[1]=0;axeAttackStarted=false;
         clock+=dt;
         if(!(input.flags&blvr_xr_bridge::PoseBridgeHmdValid)||!usablePose(input.hmdPose)) {
             // Do not republish the preceding pose or retain an interaction
             // pulse while the exact source head pose is unavailable.
             finishPlacement();sourceInput={};tracked[0]=tracked[1]=false;
             action=-1;playing=false;actionPulseUntil=pressUntil=0;
-            motionValid=false;weightedSwing.reset();shoulders[0]={};shoulders[1]={};supportHeld=false;guitarHeld=false;chestLatched=false;return;
+            motionValid=false;resetAxe();shoulders[0]={};shoulders[1]={};supportHeld=false;guitarHeld=false;chestLatched=false;return;
         }
         nativeDriving=nativeDriving&&!opening;
         if(nativeDriving!=driving) {
@@ -678,7 +686,7 @@ struct EddieLobby::Impl {
             XMMATRIX initial=XMMatrixRotationY(angle)*XMMatrixTranslation(origin.x,floorY,origin.z);
             XMStoreFloat4x4(&panel,XMMatrixTranslation(0,2.10f,-3.1f)*initial);
             lastContact[0]=lastContact[1]=1; contactLatched=false; turnLatched=false;
-            motionValid=false;weightedSwing.reset();shoulders[0]={};shoulders[1]={};supportHeld=false;guitarHeld=false;chestLatched=false;
+            motionValid=false;resetAxe();shoulders[0]={};shoulders[1]={};supportHeld=false;guitarHeld=false;chestLatched=false;
         }
         XMMATRIX navigationMatrix=XMMatrixRotationY(yaw)*XMMatrixTranslation(navigation.x,navigation.y,navigation.z);
         XMMATRIX headWorld=matrix(head)*navigationMatrix;
@@ -733,7 +741,7 @@ struct EddieLobby::Impl {
             shoulderCue[hand]=shoulders[hand].cue;
         }
         if(shoulderCue[0]==4&&guitarMoving){guitarMoving=false;guitarPlacement=guitarPlacementBeforeCarry;}
-        if(chosen!=selected) {finishPlacement();selected=chosen;supportHeld=false;motionValid=false;weightedSwing.reset();action=-1;actionPulseUntil=0;guitarHeld=false;}
+        if(chosen!=selected) {finishPlacement();selected=chosen;supportHeld=false;motionValid=false;resetAxe();action=-1;actionPulseUntil=0;guitarHeld=false;}
         lastSelectionButtons=selections;
         float turnX=0,turnY=0,moveX=0,moveY=0;
         BLVR::StickValues(touch,bindings.turnStick,turnX,turnY);
@@ -777,8 +785,19 @@ struct EddieLobby::Impl {
         XMVECTOR rootPosition=headWorld.r[3]-refEye;
         body=body*move(rootPosition); XMStoreFloat4x4(&root,body);
         for(size_t i=0;i<bones.size();++i) posed[i]=bones[i].reference;
+        // Weight moves the rendered hands and axe together. Gestures below keep
+        // reading the raw controllers, so heft never delays an attack.
+        auto weighted=input;
+        const auto holds=[&](int hand) {
+            const auto& c=input.controllers[hand];
+            return selected==1&&!driving&&(c.activeFlags&blvr_xr_bridge::ControllerGripPose)&&usablePose(c.gripPose);
+        };
+        if(holds(1))axeWeight.apply(weighted.controllers[1].gripPose,dt,axeWeightAmount,supportHeld);
+        else axeWeight.reset();
+        if(holds(1)&&holds(0)&&supportHeld)supportWeight.apply(weighted.controllers[0].gripPose,dt,axeWeightAmount,true);
+        else supportWeight.reset();
         for(int hand=0;hand<2;++hand) {
-            auto controller=input.controllers[hand];
+            auto controller=weighted.controllers[hand];
             tracked[hand]=(controller.activeFlags&blvr_xr_bridge::ControllerGripPose)!=0&&usablePose(controller.gripPose);
             equipped[hand]=tracked[hand] && hand==1 && selected==1;
             if(equipped[hand]) controller.squeeze=1;
@@ -787,7 +806,7 @@ struct EddieLobby::Impl {
         }
         if(selected==2)chestGuitar(input,body,headWorld,dt,!commandMode&&!pause&&!(nativeSolo&1u)&&!shoulders[0].claimed);
         else if((nativeSolo&2u)||earthshaker) supportHeld=false;
-        else twoHand(input,body);
+        else twoHand(weighted,body);
         playing=action>=0;
         if(playing && clock-actionStart >= (action==2?.86f:1.25f)) {
             action=-1;playing=false;
@@ -837,10 +856,10 @@ struct EddieLobby::Impl {
             !soloMode&&!commandMode&&!driving&&!pause&&!earthshaker;
         if(selected&&((actionTrigger&&!actionDown[1])||notePressed)&&!pressed) {
             action=static_cast<int>(selected);actionStart=clock;
-            // Button attacks retarget the matching owned retail arm motion.
-            // Each new press is visible, including presses during recovery.
-            // Physical swings/strums below retain the tracked controller pose.
-            physicalPlayback=false;
+            // With authoredArms, button attacks retarget the matching owned
+            // retail arm motion and each new press is visible, including during
+            // recovery. Otherwise, like physical swings, they keep tracked arms.
+            physicalPlayback=false;axeAttackStarted=selected==1;
         }
         actionDown[1]=actionTrigger;
         // Controller motion is measured relative to the head/weapon, so walking
@@ -865,10 +884,18 @@ struct EddieLobby::Impl {
         const bool shoulderBusy=selected==1?(shoulders[1].inside||shoulders[1].armed):
             selected==2?(shoulders[0].inside||shoulders[0].armed):false;
         const bool gesturesAllowed=!driving&&!pause&&!commandMode&&!earthshaker&&!shoulderBusy;
-        if(!motionValid||!gesturesAllowed)weightedSwing.reset();
-        if(gesturesAllowed&&motionValid&&dt>.003f&&dt<.10f&&(action<0||physicalPlayback)) {
-            const float travel=length(XMLoadFloat3(&axeTip)-XMLoadFloat3(&lastAxeTip));
-            if(selected==1&&tracked[1])gesture=weightedSwing.update(travel,dt);
+        if(!motionValid||!gesturesAllowed)axeSwing.reset();
+        if(gesturesAllowed&&motionValid&&dt>.003f&&dt<.10f&&(action<0||physicalPlayback||!authoredArms)) {
+            if(selected==1&&tracked[1]) {
+                // Rotate deltas, not positions: turning the head cannot swing.
+                float tip[3],grip[3];
+                XMFLOAT3 delta;
+                XMStoreFloat3(&delta,XMVector3TransformNormal(XMLoadFloat3(&axeTip)-XMLoadFloat3(&lastAxeTip),shoulderFrame));
+                tip[0]=delta.x;tip[1]=delta.y;tip[2]=delta.z;
+                XMStoreFloat3(&delta,XMVector3TransformNormal(XMLoadFloat3(&pickingHand)-XMLoadFloat3(&lastPickingHand),shoulderFrame));
+                grip[0]=delta.x;grip[1]=delta.y;grip[2]=delta.z;
+                gesture=axeSwing.update(tip,grip,dt);
+            }
             const bool crosses=(strum.x<0)!=(lastStrum.x<0);
             const float strumSpeed=length(XMLoadFloat3(&strum)-XMLoadFloat3(&lastStrum))/dt;
             const float pickingSpeed=length(XMLoadFloat3(&pickingHand)-XMLoadFloat3(&lastPickingHand))/dt;
@@ -882,13 +909,14 @@ struct EddieLobby::Impl {
             if(selected==2&&!guitarMoving&&!(nativeSolo&1u)&&tracked[0]&&tracked[1]&&!supportHeld&&crosses&&crossingY>-.65f&&crossingY<.01f&&
                std::fabs(crossingZ-.045f)<.23f&&strumSpeed>.25f&&strumSpeed<12&&pickingSpeed>.15f){gesture=true;strokeStrength=std::clamp(pickingSpeed/2.5f,.20f,1.f);}
         }
-        if(gesture&&clock-lastPhysicalAction>(selected==2?.18f:.35f)) {
+        if(gesture&&(selected==1||clock-lastPhysicalAction>.18f)) {
             action=static_cast<int>(selected);actionStart=clock;physicalPlayback=true;
-            lastPhysicalAction=clock;pulseAction=selected;actionPulseUntil=clock+(selected==2?.09f:.18f);
+            lastPhysicalAction=clock;pulseAction=selected;actionPulseUntil=clock+(selected==2?.09f:.12f);
+            axeAttackStarted=selected==1;
         }
         lastAxeTip=axeTip;lastStrum=strum;lastPickingHand=pickingHand;
         motionValid=gesturesAllowed&&(selected==1?tracked[1]:(tracked[0]&&tracked[1]));
-        if(!motionValid){actionPulseUntil=0;weightedSwing.reset();}
+        if(!motionValid){actionPulseUntil=0;axeSwing.reset();}
     }
     void draw(ID3D11Buffer* vb,ID3D11Buffer* ib,unsigned count,ID3D11ShaderResourceView* srv,
               XMMATRIX world,XMMATRIX vp,XMFLOAT4 color,XMFLOAT4 mode) {
@@ -977,7 +1005,7 @@ bool EddieLobby::exportRig(blvr_xr_bridge::RigFrame& output) const {
     output.supportHeld=p.supportHeld?1u:0u;
     output.presentationFlags=p.selected==2?blvr_xr_bridge::RigChestGuitar:0;
     output.guitarFret=p.guitarFret;
-    if(p.playing&&!p.physicalPlayback&&!p.opening&&
+    if(p.authoredArms&&p.playing&&!p.physicalPlayback&&!p.opening&&
        (p.action==3?output.trackedHandMask==3:p.action==2?output.trackedHandMask==3:(output.trackedHandMask&2u))) {
         output.liveAction=static_cast<uint32_t>(p.action);
         const float time=p.clock-p.actionStart,duration=p.action==2?.86f:1.25f;
@@ -1104,11 +1132,17 @@ bool EddieLobby::fretting() const {return impl_->guitarHeld;}
 unsigned EddieLobby::fretNote() const {return impl_->fingerNote;}
 unsigned EddieLobby::shoulderCue(unsigned hand) const {return hand<2?impl_->shoulderCue[hand]:0;}
 float EddieLobby::strokeStrength() const {return impl_->strokeStrength;}
+float EddieLobby::swingPower() const {return impl_->axeSwing.power;}
+bool EddieLobby::axeAttackStarted() const {return impl_->axeAttackStarted;}
+bool EddieLobby::twoHanded() const {return impl_->supportHeld;}
+void EddieLobby::axeImpact(float strength) {
+    impl_->axeWeight.impact(strength);impl_->supportWeight.impact(strength);
+}
 unsigned EddieLobby::placementEvent() const {return impl_->placementEvent;}
 void EddieLobby::update(const blvr_xr_bridge::PoseBridge& input,float seconds,bool opening,uint32_t nativeSolo,bool driving) {
     if(!ready())return;
     if(!std::isfinite(seconds)||seconds>=.10f||seconds<=0) {
-        impl_->motionValid=false;impl_->weightedSwing.reset();
+        impl_->motionValid=false;impl_->resetAxe();
         impl_->shoulders[0]={};impl_->shoulders[1]={};impl_->actionPulseUntil=0;
     }
     impl_->update(input,std::isfinite(seconds)?std::clamp(seconds,0.f,.05f):0.f,opening,nativeSolo,driving,BLVR::ActiveBindings());
@@ -1229,6 +1263,8 @@ bool EddieLobby::initialize(ID3D11Device* device,ID3D11DeviceContext* context,co
 }
 
 bool EddieLobby::visualTest(const std::filesystem::path& assets,const std::filesystem::path& output,std::string& failure) {
+    // Exact-placement checks need the unweighted rig and the authored-arm path.
+    SetEnvironmentVariableA("BLVR_AXE_WEIGHT","0");SetEnvironmentVariableA("BLVR_BUTTON_ATTACK_ANIMATION","1");
     try {
         ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> context;D3D_FEATURE_LEVEL level{};
         check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&device,&level,&context),"Rig test device");
@@ -1597,8 +1633,41 @@ bool EddieLobby::visualTest(const std::filesystem::path& assets,const std::files
         }
         rig.selected=1;rig.action=-1;rig.motionValid=false;rig.lastPhysicalAction=-10;
         for(int i=0;i<7;++i)lobby.update(frame,1.f/90);
+        const float swingStart=frame.controllers[1].gripPose.position[2];
         for(int i=0;i<3;++i){frame.controllers[1].gripPose.position[2]-=.06f;lobby.update(frame,1.f/90);}
+        if(lobby.physicalAction())throw std::runtime_error("A short jab produced a full axe attack");
+        for(int i=0;i<10;++i){frame.controllers[1].gripPose.position[2]-=.06f;lobby.update(frame,1.f/90);}
         if(lobby.physicalAction()!=1)throw std::runtime_error("Physical axe swing did not produce native attack pulse");
+        frame.controllers[1].gripPose.position[2]=swingStart-.18f;
+        {
+            // A whole overhead chop: the wind-up carries the hand back through
+            // the shoulder socket, with grip held, and must neither attack nor
+            // stow. The blow itself must land exactly once at either cadence.
+            const auto saved=frame;
+            std::fill_n(frame.hmdPose.orientation,4,0.f);frame.hmdPose.orientation[3]=1;
+            frame.controllers[0].squeeze=0;frame.controllers[1].squeeze=1;
+            for(float rate:{72.f,90.f}) {
+                bool socket=false;int windup=0,blow=0;
+                const auto swingTo=[&](float from,float to,float seconds,int& strikes) {
+                    const int steps=static_cast<int>(seconds*rate+.5f);
+                    for(int i=1;i<=steps;++i) {
+                        const float u=static_cast<float>(i)/static_cast<float>(steps),degrees=from+(to-from)*u*u*(3-2*u);
+                        const XMMATRIX turn=XMMatrixRotationX(degrees*XM_PI/180);
+                        const XMVECTOR offset=XMVectorSet(.2f,-.2f,0,0)+XMVector3TransformNormal(XMVectorSet(0,0,-.30f,0),turn);
+                        for(int k=0;k<3;++k)frame.controllers[1].gripPose.position[k]=frame.hmdPose.position[k]+XMVectorGetByIndex(offset,k);
+                        XMStoreFloat4(reinterpret_cast<XMFLOAT4*>(frame.controllers[1].gripPose.orientation),XMQuaternionRotationMatrix(uprightGrip*turn));
+                        lobby.update(frame,1/rate);strikes+=rig.axeAttackStarted;socket=socket||rig.shoulders[1].inside;
+                    }
+                };
+                rig.resetAxe();rig.motionValid=false;rig.shoulders[1]={};
+                swingTo(0,.01f,.3f,windup);swingTo(0,130,.4f,windup);swingTo(130,-20,.35f,blow);
+                if(!socket||windup||blow!=1||rig.selected!=1) {
+                    char detail[160]{};sprintf_s(detail,"Overhead chop through the shoulder failed: socket=%d windup=%d blow=%d weapon=%u",socket,windup,blow,rig.selected);
+                    throw std::runtime_error(detail);
+                }
+            }
+            frame=saved;rig.resetAxe();rig.motionValid=false;rig.shoulders[1]={};
+        }
         const auto beforePausedMotion=frame.controllers[1];
         frame.controllers[0].buttons=blvr_xr_bridge::ControllerMenuClick;
         for(int i=0;i<8;++i){frame.controllers[1].gripPose.position[2]-=.03f;lobby.update(frame,1.f/90,false);}
@@ -1700,6 +1769,10 @@ bool EddieLobby::visualTest(const std::filesystem::path& assets,const std::files
             blvr_xr_bridge::RigFrame request{};
             if(!buttonLobby.exportRig(request)||request.liveAction!=weapon||request.liveActionWeight<.5f)
                 throw std::runtime_error("Button attack did not request current-frame native retargeting");
+            buttons.authoredArms=false;
+            if(!buttonLobby.exportRig(request)||request.liveAction||request.selectedWeapon!=weapon)
+                throw std::runtime_error("Button attack took the player's tracked arms");
+            buttons.authoredArms=true;
             if(length(XMLoadFloat4x4(&neutralWrist).r[3]-XMLoadFloat4x4(&attackingWrist).r[3])>.002f)
                 throw std::runtime_error("Host substituted recorded movement for the game's live pose");
             if(std::memcmp(&stableRoot,&buttons.root,sizeof(stableRoot))||buttons.physicalPlayback||buttons.selected!=weapon)

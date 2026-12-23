@@ -597,13 +597,16 @@ def gui(root, controls_only=False, settings_only=False, launch=False):
         ('guitar_distance_cm', 'Guitar in front (cm)', list(range(20, 71, 5))),
         ('guitar_angle_degrees', 'Neck angle (degrees)', list(range(0, 71, 5))),
         ('guitar_face_degrees', 'String face upward (degrees)', list(range(0, 81, 5))),
+        ('axe_weight_percent', 'Axe weight (0 = none)', list(range(0, 101, 10))),
     ]:
         row = ttk.Frame(settings_tab); row.pack(fill='x', pady=5)
         ttk.Label(row, text=label, width=29).pack(side='left')
         variable = tk.StringVar(value=str(preferences[key])); fields[key] = variable
         ttk.Combobox(row, textvariable=variable, values=choices, width=14).pack(side='left')
     for key, label in [('edge_aa', 'Smooth edges'), ('telemetry', 'Detailed troubleshooting logs'),
-                       ('performance_logging', 'Performance logging')]:
+                       ('performance_logging', 'Performance logging'),
+                       ('blade_trails', 'Weapon trails follow your blade'),
+                       ('button_attack_animation', 'Button attacks play the original arm animation')]:
         variable = tk.BooleanVar(value=preferences[key]); fields[key] = variable
         ttk.Checkbutton(settings_tab, text=label, variable=variable).pack(anchor='w', pady=4)
     ttk.Label(settings_tab, text='Basic launcher and installer logs are always saved. For a difficult issue, enable detailed logs,\n'

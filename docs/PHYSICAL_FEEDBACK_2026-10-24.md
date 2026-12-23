@@ -5,6 +5,24 @@ Development work, not whole-game acceptance. The requested target is Meta at
 profile and a per-launch 90 Hz configuration. The system runtime was not changed.
 Simulator results do not establish physical vibration strength or comfort.
 
+## Update, 23 December 2026: combat feel
+
+This supersedes the axe-stroke, inertia, button-attack and ribbon-default
+statements below.
+
+- `AxeSwing` replaces the travel/recovery detector. It needs blade speed, blade
+  travel and hand travel; flicks, wind-ups and slow waving are rejected, and a
+  reversal starts the next blow without a pause.
+- `AxeWeight` makes the rendered hands and axe trail the controllers, bounded and
+  without overshoot. A second hand steadies it. Detection reads raw controllers.
+- Native rumble that rises within 700 ms of an attack is treated as contact: the
+  axe holds briefly and both gripping hands pulse. It is inferred, so damage taken
+  in that window can also trigger it.
+- Button attacks keep tracked arms unless `button_attack_animation` is on.
+- The launcher now enables the tracked ribbon root; `blade_trails` turns it off.
+- Checked with synthetic motion and the offline rig test only. Heft, vibration
+  strength and trail appearance have **not** been judged in a headset or game run.
+
 ## Implemented
 
 - Right shoulder selects the axe; left shoulder selects the guitar. A fresh grip

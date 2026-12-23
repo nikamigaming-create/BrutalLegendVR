@@ -191,8 +191,8 @@ both eyes; 25 real retail formatter cases also passed. Left-trigger unit
 research remains separate; its native purchase is confirmed for Headbangers,
 with the resulting health effect still unverified.
 
-Button attacks request the game's current rendered arm pose, including another
-press during recovery. Walking uses native poses too; no motion recording is required. Physical swings and strums keep the tracked hands.
+Button attacks keep your tracked arms. The VR setting **Button attacks play the
+original arm animation** restores the game's rendered arm pose. Walking uses native poses too; no motion recording is required. Physical swings and strums keep the tracked hands.
 Native input tests cover the RTS mappings. Simulator testing has reached native
 AI Practice, tracked flight and build-wheel selection. The build wheel's
 native recruitment, unit spawning, Stage 2/3 progression, a Headbanger research
