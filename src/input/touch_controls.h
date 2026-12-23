@@ -20,6 +20,7 @@ constexpr uint32_t HostOpeningAxesMetadata = 1u<<21;
 constexpr uint32_t BuildRadialMetadata = 1u<<20;
 constexpr uint32_t GuitarFretMetadata = 1u<<19;
 constexpr uint32_t HostSayingsMetadata = 1u<<18;
+constexpr uint32_t ShoulderReachMetadata = 1u<<17;
 struct NativeControls {
     uint8_t buttons[NativeActionCount]{};
     uint8_t analog[2]{};
@@ -55,7 +56,7 @@ inline NativeControls MapTouch(const TouchControls& in,const ControlBindings& bi
         press(action,down(action)&&(bindings.actions[id].command?out.command:normal));
     }
     const bool attack=normal&&!out.radial&&!in.soloNotes&&!in.driving&&!pause;
-    const bool combo=attack&&!in.guitarFretting&&EarthshakerHeld(in,bindings);
+    const bool combo=attack&&!in.guitarFretting&&!in.shoulderReach&&EarthshakerHeld(in,bindings);
     press(Axe,attack&&(combo||(down(Axe)&&(!in.rigMetadata||in.weapon==1))||in.physical==1));
     press(Guitar,attack&&(combo||(down(Guitar)&&in.rigMetadata&&in.weapon==2)||
         (!in.rigMetadata&&down(Target))||in.physical==2));

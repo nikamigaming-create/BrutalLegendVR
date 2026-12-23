@@ -85,15 +85,17 @@ struct RoadieRoom {
         part(0,2.99f,0,1.28f,.35f,.73f,{.15f,.12f,.085f},Iron);
         for(int i=0;i<7;++i)part(-.49f+.15f*static_cast<float>(i),3.f,.38f,.035f,.04f,.018f,{.8f,.27f,.04f},Ember);
     }
-    RoadieRoom() {
+    // mountOnly: just the display mount and floor inlays, for a stage whose
+    // scenery comes from the player's own game files.
+    explicit RoadieRoom(bool mountOnly=false) {
         using DirectX::XMFLOAT3;
         const XMFLOAT3 basalt{.19f,.215f,.24f},iron{.13f,.145f,.16f},brass{.40f,.235f,.085f};
         // Broad stone terrace, a recessed centre medallion and inlaid perimeter.
-        face({-25,0,25},{25,0,25},{25,0,-25},{-25,0,-25},{.22f,.23f,.25f},Floor);
+        if(!mountOnly)face({-25,0,25},{25,0,25},{25,0,-25},{-25,0,-25},{.22f,.23f,.25f},Floor);
         ring(0,.008f,0,2.02f,2.10f,brass,Brass);
         ring(0,.009f,0,2.15f,2.18f,iron,Iron);
         ring(0,.007f,0,6.65f,6.82f,brass,Brass);
-        for(int i=0;i<24;++i) {
+        for(int i=0;i<24&&!mountOnly;++i) {
             const float a=6.2831853f*static_cast<float>(i)/24;
             const float x=6.76f*std::sin(a),z=6.76f*std::cos(a);
             column(x,0,z,.075f,.065f,.65f,6,iron,Iron);
@@ -121,6 +123,7 @@ struct RoadieRoom {
         for(float h:{1.09f,3.06f})box(0,h,-3.07f,3.55f,.12f,.23f,brass,Brass);
         box(0,.50f,-3.4f,1.23f,1.f,.62f,iron,Iron);
         box(0,1.04f,-3.08f,1.05f,.41f,.20f,brass,Brass);
+        if(mountOnly)return;
         // Surrounding gear sits outside the clear walking circle.
         for(float side:{-1.f,1.f}) {
             const float bannerX=side*4.2f,bannerZ=-5.8f;

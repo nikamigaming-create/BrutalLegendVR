@@ -24,10 +24,20 @@ public:
     bool initialize(ID3D11Device*, ID3D11DeviceContext*, const std::filesystem::path&, std::string&);
     bool ready() const;
     void update(const blvr_xr_bridge::PoseBridge&, float seconds, bool openingRoom = true, uint32_t nativeSolo = 0, bool driving = false);
+    // A story film takes the player out of Eddie and into the seat in the first
+    // room; its end brings them back. Returns whether the room is on show.
+    bool watch(bool film,float aspect,float seconds,bool wide=false); // wide: trim the bars round a 16:9 film
+    bool watching() const;
+    bool satDown() const;bool returned() const; // edges, last watch() only
     bool confirming() const;
+    const std::string& openingNote() const; // what the opening found at startup
+    const char* openingPhase() const;
+    bool openingHolds() const; // the album film owns the controls
+    unsigned openingCue(unsigned hand) const; // AlbumOpening::Cue bits, this update
     unsigned selectedWeapon() const; // 0 hands, 1 axe, 2 guitar
     unsigned physicalAction() const; // leased native action pulse
     bool fretting() const;
+    bool shoulderReach() const; // a grip is taking a weapon, not half an Earthshaker
     unsigned fretNote() const; // 1/2/3 native note, latched through a stroke
     unsigned shoulderCue(unsigned hand) const;
     float strokeStrength() const;
@@ -44,6 +54,8 @@ public:
                 const XrView&, ID3D11ShaderResourceView* menu);
     static bool visualTest(const std::filesystem::path& assets,
                            const std::filesystem::path& output, std::string& failure);
+    static bool openingTest(const std::filesystem::path& assets,
+                            const std::filesystem::path& output, std::string& failure);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

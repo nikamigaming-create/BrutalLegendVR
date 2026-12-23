@@ -2,16 +2,20 @@
 #include "physical_feedback.h"
 #include "axe_weight.h"
 #include "roadie_room.h"
+#include "opening_stage.h"
+#include "movie_seat.h"
 #include "../bridge/eddie_dimensions.h"
 #include "../bridge/native_hand_bridge.h"
 #include "../bridge/blvr_ui_bridge.h"
 #include "../input/pose_controls.h"
 #include <windows.h>
+#include <mmsystem.h>
 #include <DirectXMath.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <wincodec.h>
 #include <algorithm>
+#include <cstdio>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -268,6 +272,8 @@ struct EddieLobby::Impl {
     float chestYaw=0,guitarY=.28f;
     unsigned guitarFret=0,fingerNote=1;
     bool earthshakerDown=false;
+    ShoulderReach reach;
+    OwnedWeapons owned;
     uint64_t sourceControlsSignature=0;
     XMFLOAT3 supportPoint{},lastAxeTip{},lastStrum{},lastPickingHand{};
     bool motionValid=false;
@@ -290,6 +296,129 @@ struct EddieLobby::Impl {
     unsigned generation=0,recenter=0,width=0,height=0;
     bool loaded=false;
     blvr_xr_bridge::PoseBridge sourceInput{};
+    // The album opening. Room space: floor y=0, player at the origin, -Z ahead.
+    OpeningStage stage;AlbumOpening show;
+    // Story films, watched as yourself from the same room.
+    MovieSeat seat;float filmAspect=16.f/9,filmCrop=1;unsigned weaponBeforeFilm=0;bool seatPending=false;
+    XMFLOAT4X4 screenRoom{};bool layFilmHands=false;
+    bool showPending=false,skipHeld=true,showSound=false;
+    std::filesystem::path showData;
+    unsigned frameCount=0,showCues[2]{};
+    std::string openingNote;
+    ComPtr<ID3D11Buffer> contactPalette;
+    XMFLOAT2 palmShadow[2]{};float palmLift[2]{1,1};
+    static XMMATRIX tableRoom() {
+        // Life-size, a comfortable reach down and ahead, tipped to be read.
+        return XMMatrixRotationX(.26f)*XMMatrixTranslation(0,blvr_rig::EyeHeightMeters-.50f,-.40f);
+    }
+    XMMATRIX roomToWorld() const {return XMMatrixTranslation(0,-2.10f,3.1f)*XMLoadFloat4x4(&panel);}
+    // Eddie's hand laid exactly over the filmed one: palm-frame (x,z) to table,
+    // for the palm and each finger. Fitted by scripts/fit_filmed_hands.py.
+    float filmedPose[2][6][3][2]{};
+    XMMATRIX laidPart(int hand,int part) const {
+        const auto& m=filmedPose[hand][part];
+        return XMMATRIX(XMVectorSet(m[0][0],0,m[0][1],0),XMVectorSet(0,1,0,0),XMVectorSet(m[1][0],0,m[1][1],0),XMVectorSet(m[2][0],.016f,m[2][1],1));
+    }
+    XMMATRIX contactPalm(int hand) const {
+        const auto& m=filmedPose[hand][0];
+        const float turn=std::atan2(m[1][0],m[1][1]);
+        return XMMatrixScaling(handScale,handScale,handScale)*XMMatrixRotationY(turn)*
+            XMMatrixTranslation(m[2][0],.016f,m[2][1])*tableRoom()*roomToWorld();
+    }
+    // Skin matrix of one hand bone while it is still part of the photograph.
+    bool laidSkin(size_t joint,XMMATRIX& result) const {
+        static const char* const fingers[]{"Thumb1","Index1","Middle1","Ring1","Pinky1"};
+        for(int hand=0;hand<2;++hand) {
+            const std::string prefix=hand==0?"Lf_":"Rt_";
+            if(!descendant(static_cast<int>(joint),bone((prefix+"Wrist").c_str())))continue;
+            int part=0;
+            for(int finger=0;finger<5;++finger)if(descendant(static_cast<int>(joint),bone((prefix+fingers[finger]).c_str())))part=finger+1;
+            result=XMMatrixInverse(nullptr,palm(hand))*XMMatrixScaling(handScale,handScale,handScale)*laidPart(hand,part);return true;
+        }
+        return false;
+    }
+    std::vector<int> handOf; // 0/1 for bones at or below a wrist, else -1
+    std::vector<XMFLOAT4X4> laidHand;
+    void prepareLaidHand() {
+        laidHand.resize(bones.size());handOf.assign(bones.size(),-1);
+        for(size_t i=0;i<bones.size();++i) {
+            XMMATRIX m;if(!laidSkin(i,m))continue;
+            XMStoreFloat4x4(&laidHand[i],m);handOf[i]=descendant(static_cast<int>(i),bone("Lf_Wrist"))?0:1;
+        }
+    }
+    void loosenHands(XMMATRIX body) {
+        // Morph the photographed hand's shape into the player's own.
+        const XMMATRIX toBody=tableRoom()*roomToWorld()*XMMatrixInverse(nullptr,body);
+        for(size_t i=0;i<bones.size();++i) {
+            if(handOf[i]<0)continue;
+            const float own=show.hands[handOf[i]].follow;if(own>=1)continue;
+            const XMMATRIX a=XMLoadFloat4x4(&laidHand[i])*toBody,b=XMLoadFloat4x4(&skin[i]);
+            XMMATRIX mixed;for(int row=0;row<4;++row)mixed.r[row]=XMVectorLerp(a.r[row],b.r[row],own);
+            XMStoreFloat4x4(&skin[i],mixed);
+        }
+    }
+    void sound(const char* name) const {
+        if(showSound)PlaySoundW((showData/name).c_str(),nullptr,SND_FILENAME|SND_ASYNC|SND_NODEFAULT);
+    }
+    void advanceShow(blvr_xr_bridge::PoseBridge& input,float dt) {
+        showCues[0]=showCues[1]=0;
+        if(!opening){if(show.active()){show.finish();if(showSound)PlaySoundW(nullptr,nullptr,0);}showPending=false;return;}
+        if(showPending){showPending=false;stage.restart();show.start();skipHeld=true;sound("lay.wav");}
+        if(!show.active())return;
+        const XMMATRIX inverse=XMMatrixInverse(nullptr,tableRoom()*roomToWorld());
+        std::array<AlbumOpening::Input,2> palms;bool skip=false;
+        for(int hand=0;hand<2;++hand) {
+            auto& c=input.controllers[hand];
+            skip=skip||c.trigger>.75f||(c.buttons&(blvr_xr_bridge::ControllerPrimaryClick|blvr_xr_bridge::ControllerSecondaryClick|blvr_xr_bridge::ControllerMenuClick));
+            auto& p=palms[hand];
+            p.tracked=(c.activeFlags&blvr_xr_bridge::ControllerGripPose)&&usablePose(c.gripPose);
+            if(p.tracked) {
+                XMFLOAT3 at;XMStoreFloat3(&at,XMVector3TransformCoord((matrix(c.gripPose)*XMLoadFloat4x4(&nav)).r[3],inverse));
+                p.x=at.x;p.z=at.z;p.height=at.y;
+                palmShadow[hand]={at.x-(hand?1.f:-1.f)*AlbumOpening::PalmX,at.z-AlbumOpening::PalmZ};
+                palmLift[hand]=(std::max)(0.f,at.y-.02f);
+            } else palmLift[hand]=4;
+        }
+        const auto before=show.phase;
+        show.update(dt,palms,skip&&!skipHeld);skipHeld=skip;
+        showCues[0]=show.cues[0];showCues[1]=show.cues[1];
+        const unsigned cues=showCues[0]|showCues[1];
+        if(cues&AlbumOpening::CuePeel)sound("peel.wav");
+        // Touching PRESS START really does press it in the game underneath.
+        if(cues&AlbumOpening::CueTouch)pressUntil=clock+.22f;
+        if(show.phase!=before) {
+            if(show.phase==AlbumOpening::Opening)sound("open.wav");
+            if(show.phase==AlbumOpening::Zoom)sound("pull.wav");
+            if(show.phase==AlbumOpening::Arrive)sound("arrive.wav");
+        }
+        stage.play(show);
+        if(show.onTable())for(auto& c:input.controllers) {
+            // The table owns both hands: no walking, turning or equipping yet.
+            c.trigger=c.squeeze=c.thumbstickX=c.thumbstickY=0;c.buttons=0;
+        }
+    }
+    void layContactPose(XMMATRIX body) {
+        // Skin the hands flat on the photograph, purely to know which point of
+        // the picture belongs to which point of skin.
+        blvr_xr_bridge::ControllerState flat{};
+        for(int hand=0;hand<2;++hand){XMFLOAT4X4 palmPose;XMStoreFloat4x4(&palmPose,contactPalm(hand));arm(hand,flat,body,&palmPose);}
+        const XMMATRIX toTable=body*XMMatrixInverse(nullptr,tableRoom()*roomToWorld());
+        std::array<XMFLOAT4X4,MaxBones> laid{};
+        for(size_t i=0;i<bones.size();++i) {
+            XMStoreFloat4x4(&laid[i],XMLoadFloat4x4(&bones[i].inverse)*XMLoadFloat4x4(&posed[i])*toTable);
+            if(handOf[i]>=0)laid[i]=laidHand[i];
+            posed[i]=bones[i].reference;
+        }
+        context->UpdateSubresource(contactPalette.Get(),0,nullptr,laid.data(),0,0);
+    }
+    void peelArm(int hand,blvr_xr_bridge::ControllerState controller,XMMATRIX body) {
+        const auto& state=show.hands[hand];XMMATRIX laid=contactPalm(hand);
+        if(tracked[hand]&&state.follow>0) {
+            const XMMATRIX live=XMMatrixScaling(handScale,handScale,handScale)*palmOffset(hand)*matrix(controller.gripPose)*XMLoadFloat4x4(&nav);
+            laid=blendMatrices(laid,live,state.follow);
+        }
+        controller.squeeze*=state.follow;XMFLOAT4X4 palmPose;XMStoreFloat4x4(&palmPose,laid);arm(hand,controller,body,&palmPose);
+    }
     int bone(const char* name) const {
         for(size_t i=0;i<bones.size();++i) if(bones[i].name==name) return static_cast<int>(i);
         throw std::runtime_error(std::string("Required Eddie joint missing: ")+name);
@@ -649,11 +778,12 @@ struct EddieLobby::Impl {
         // The wrist solve can never take ownership of the floating instrument.
         XMStoreFloat4x4(&weapons[0],weapon);
     }
-    void update(const blvr_xr_bridge::PoseBridge& input,float dt,bool openingRoom,uint32_t nativeSolo,bool nativeDriving,
+    void update(const blvr_xr_bridge::PoseBridge& source,float dt,bool openingRoom,uint32_t nativeSolo,bool nativeDriving,
         const BLVR::ControlBindings& bindings) {
-        opening=openingRoom;
+        opening=openingRoom;++frameCount;
         placementEvent=0;shoulderCue[0]=shoulderCue[1]=0;axeAttackStarted=false;
         clock+=dt;
+        auto input=source;
         if(!(input.flags&blvr_xr_bridge::PoseBridgeHmdValid)||!usablePose(input.hmdPose)) {
             // Do not republish the preceding pose or retain an interaction
             // pulse while the exact source head pose is unavailable.
@@ -688,6 +818,21 @@ struct EddieLobby::Impl {
             lastContact[0]=lastContact[1]=1; contactLatched=false; turnLatched=false;
             motionValid=false;resetAxe();shoulders[0]={};shoulders[1]={};supportHeld=false;guitarHeld=false;chestLatched=false;
         }
+        if(seatPending) {
+            // Eddie may face anywhere by now. The room turns to the player.
+            seatPending=false;finishPlacement();navigation={};yaw=0;turnLatched=true;
+            XMStoreFloat4x4(&nav,XMMatrixIdentity());
+            XMStoreFloat4x4(&panel,XMMatrixTranslation(0,2.10f,-3.1f)*XMMatrixRotationY(uprightHeading(matrix(head)))*
+                XMMatrixTranslation(head.position[0],floorY,head.position[2]));
+            layFilmHands=!handOf.empty();
+        }
+        if(seat.active()) {
+            selected=0;action=-1;actionPulseUntil=0;motionValid=false;resetAxe();supportHeld=false;guitarHeld=false;
+            shoulders[0]={};shoulders[1]={};lastSelectionButtons=pendingSelection=0;
+            for(auto& c:input.controllers)c.buttons&=~(blvr_xr_bridge::ControllerPrimaryClick|blvr_xr_bridge::ControllerSecondaryClick);
+        }
+        advanceShow(input,dt);
+        const bool album=show.active()&&show.onTable();
         XMMATRIX navigationMatrix=XMMatrixRotationY(yaw)*XMMatrixTranslation(navigation.x,navigation.y,navigation.z);
         XMMATRIX headWorld=matrix(head)*navigationMatrix;
         const auto& right=input.controllers[1];
@@ -695,11 +840,14 @@ struct EddieLobby::Impl {
         const auto touch=BLVR::TouchFromPose(input);
         const bool commandMode=BLVR::CommandHeld(touch,bindings);
         const bool nativePause=(nativeSolo&blvr_ui_bridge::PauseMenu)!=0;
+        owned.update(!opening&&(nativeSolo&blvr_ui_bridge::AxeMissing),!opening&&(nativeSolo&blvr_ui_bridge::GuitarMissing),dt);
         nativeSolo&=blvr_ui_bridge::SoloRadial|blvr_ui_bridge::SoloNotes|blvr_ui_bridge::BuildRadial;
         const bool pause=nativePause||BLVR::ScopedActionDown(touch,BLVR::UiStart,commandMode,bindings)||
             BLVR::ScopedActionDown(touch,BLVR::Journal,commandMode,bindings)||BLVR::RecenterHeld(touch,bindings)||touch.hostSayings;
+        const bool bothGrips=BLVR::EarthshakerHeld(touch,bindings);
+        const bool reaching=reach.update(shoulders,bothGrips);
         const bool earthshaker=!opening&&!driving&&!commandMode&&!nativeSolo&&
-            !pause&&!guitarHeld&&BLVR::EarthshakerHeld(touch,bindings);
+            !pause&&!guitarHeld&&!reaching&&bothGrips;
         // BuildRadial also needs the guitar as its native UI carrier. Preserve
         // that attachment policy without interpreting it as timed solo notes.
         const bool soloMode=!driving&&(nativeSolo||touch.hostRadial||(!commandMode&&!pause&&
@@ -738,8 +886,9 @@ struct EddieLobby::Impl {
             chosen=shoulders[hand].update(local.x,local.y,local.z,c.squeeze,valid,
                 !driving&&!commandMode&&!soloMode&&!earthshaker&&!pause,
                 hand,chosen);
-            shoulderCue[hand]=shoulders[hand].cue;
+            shoulderCue[hand]=owned.has(hand==1?1u:2u)?shoulders[hand].cue:0;
         }
+        chosen=owned.allow(chosen);
         if(shoulderCue[0]==4&&guitarMoving){guitarMoving=false;guitarPlacement=guitarPlacementBeforeCarry;}
         if(chosen!=selected) {finishPlacement();selected=chosen;supportHeld=false;motionValid=false;resetAxe();action=-1;actionPulseUntil=0;guitarHeld=false;}
         lastSelectionButtons=selections;
@@ -785,6 +934,7 @@ struct EddieLobby::Impl {
         XMVECTOR rootPosition=headWorld.r[3]-refEye;
         body=body*move(rootPosition); XMStoreFloat4x4(&root,body);
         for(size_t i=0;i<bones.size();++i) posed[i]=bones[i].reference;
+        if((album&&show.phase>=AlbumOpening::Lifting)||layFilmHands){layContactPose(body);layFilmHands=false;}
         // Weight moves the rendered hands and axe together. Gestures below keep
         // reading the raw controllers, so heft never delays an attack.
         auto weighted=input;
@@ -801,8 +951,8 @@ struct EddieLobby::Impl {
             tracked[hand]=(controller.activeFlags&blvr_xr_bridge::ControllerGripPose)!=0&&usablePose(controller.gripPose);
             equipped[hand]=tracked[hand] && hand==1 && selected==1;
             if(equipped[hand]) controller.squeeze=1;
-            if(tracked[hand]) arm(hand,controller,body);
-
+            if(album&&show.phase==AlbumOpening::Lifting)peelArm(hand,controller,body);
+            else if(tracked[hand]) arm(hand,controller,body);
         }
         if(selected==2)chestGuitar(input,body,headWorld,dt,!commandMode&&!pause&&!(nativeSolo&1u)&&!shoulders[0].claimed);
         else if((nativeSolo&2u)||earthshaker) supportHeld=false;
@@ -815,6 +965,7 @@ struct EddieLobby::Impl {
         // retargets its current native pose inside that exact stereo pair.
         for(size_t i=0;i<bones.size();++i)
             XMStoreFloat4x4(&skin[i],XMLoadFloat4x4(&bones[i].inverse)*XMLoadFloat4x4(&posed[i]));
+        if(album&&show.phase==AlbumOpening::Lifting)loosenHands(body);
         // Gameplay exports the CPU pose to the native renderer. This host GPU
         // palette is consumed only by the opening room, including while driving.
         if(opening)context->UpdateSubresource(palette.Get(),0,nullptr,skin.data(),0,0);
@@ -823,7 +974,7 @@ struct EddieLobby::Impl {
         const XMMATRIX invButton=XMMatrixInverse(nullptr,buttonWorld);
         bool released=true,pressed=false;
         for(int hand=0;hand<2;++hand) {
-            if(!opening||pause||!tracked[hand]||equipped[hand]||playing||supportHeld) {lastContact[hand]=1;continue;}
+            if(!opening||show.active()||pause||!tracked[hand]||equipped[hand]||playing||supportHeld) {lastContact[hand]=1;continue;}
             const int index=bone(hand==0?"Lf_Index3":"Rt_Index3");
             const XMVECTOR tip=XMVector3TransformCoord(point(posed[index]),body*invButton);
             const float x=XMVectorGetX(tip),y=XMVectorGetY(tip),z=XMVectorGetZ(tip);
@@ -834,7 +985,7 @@ struct EddieLobby::Impl {
         }
         // Aimed trigger is an accessible alternative using the same button.
         const bool trigger=BLVR::TouchValue(touch,bindings.openingConfirmAlternate)>.65f;
-        if(opening&&!pause&&!selected&&trigger && !triggerDown && (right.activeFlags&blvr_xr_bridge::ControllerAimPose)) {
+        if(opening&&!show.active()&&!pause&&!selected&&trigger && !triggerDown && (right.activeFlags&blvr_xr_bridge::ControllerAimPose)) {
             const XMMATRIX ray=matrix(right.aimPose)*navigationMatrix*invButton;
             const XMVECTOR o=ray.r[3],dir=-ray.r[2];
             const float dz=XMVectorGetZ(dir),oz=XMVectorGetZ(o);
@@ -939,10 +1090,42 @@ struct EddieLobby::Impl {
         std::memcpy(eyePose.orientation,&view.pose.orientation,sizeof(view.pose.orientation));
         std::memcpy(eyePose.position,&view.pose.position,sizeof(view.pose.position));
         const XMMATRIX viewMatrix=XMMatrixInverse(nullptr,matrix(eyePose)*XMLoadFloat4x4(&nav));
-        constexpr float nearZ=.025f,farZ=80;
+        constexpr float nearZ=.025f;const float farZ=stage.ready()?900.f:80.f;
         const XMMATRIX projection=XMMatrixPerspectiveOffCenterRH(std::tan(view.fov.angleLeft)*nearZ,
             std::tan(view.fov.angleRight)*nearZ,std::tan(view.fov.angleDown)*nearZ,std::tan(view.fov.angleUp)*nearZ,nearZ,farZ);
         const XMMATRIX vp=viewMatrix*projection;
+        if(stage.ready()) {
+            const XMMATRIX room=roomToWorld(),toRoom=XMMatrixInverse(nullptr,room);
+            StageView look{};XMStoreFloat4x4(&look.room,room);XMStoreFloat4x4(&look.table,tableRoom());XMStoreFloat4x4(&look.viewProjection,room*vp);
+            XMStoreFloat3(&look.eye,(matrix(eyePose)*XMLoadFloat4x4(&nav)*toRoom).r[3]);
+            look.time=clock;look.pressed=clock<pressUntil;look.menu=menu;look.palette=palette.Get();look.contactPalette=contactPalette.Get();
+            look.show=&show;look.frame=frameCount;
+            for(int hand=0;hand<2;++hand){look.shadow[hand]=palmShadow[hand];look.lift[hand]=palmLift[hand];}
+            if(seat.active()) {
+                // The picture leaves its frame and comes to the player's eyes.
+                const float pull=seat.pull(),aspect=std::clamp(filmAspect,.5f,3.f);
+                // A film fills the frame; a squarer menu page stands taller before it.
+                const float hungHeight=aspect>1.5f?3.1f/aspect:2.7f,nearWidth=(std::max)(4.4f,4.4f*aspect);
+                const XMMATRIX headRoom=matrix(sourceInput.hmdPose)*XMLoadFloat4x4(&nav)*toRoom;
+                const XMMATRIX hung=XMMatrixTranslation(0,aspect>1.5f?2.10f:2.2f,aspect>1.5f?-3.1f:-2.9f);
+                const XMMATRIX close=XMMatrixTranslation(0,0,-.95f)*XMMatrixRotationY(uprightHeading(headRoom))*move(headRoom.r[3]);
+                const float span=hungHeight*aspect+(nearWidth-hungHeight*aspect)*pull;
+                XMStoreFloat4x4(&screenRoom,XMMatrixScaling(span,span/aspect,1)*blendMatrices(hung,close,pull));
+                look.screen=&screenRoom;look.filmCrop=filmCrop;look.eddie=handOf.empty()?1.f:seat.eddie();
+                look.flash=.35f*std::pow(pull,8.f);
+            }
+            std::vector<StageMesh> rig;
+            for(const auto& mesh:meshes) {
+                XMMATRIX transform=XMLoadFloat4x4(&root);
+                if(mesh.group) {
+                    if((mesh.group==1&&!equipped[1])||(mesh.group==2&&selected!=2))continue;
+                    transform=XMLoadFloat4x4(&weapons[mesh.group==1?1:0]);
+                }
+                StageMesh m;m.vertices=mesh.vb.Get();m.indices=mesh.ib.Get();m.count=mesh.count;m.texture=mesh.texture.Get();m.color=mesh.color;
+                XMStoreFloat4x4(&m.world,transform*toRoom);m.skinned=mesh.group==0;rig.push_back(m);
+            }
+            look.rig=&rig;stage.render(target,w,h,look);return;
+        }
         const float background[]{.018f,.023f,.035f,1}; context->ClearRenderTargetView(target,background);
         context->ClearDepthStencilView(depthView.Get(),D3D11_CLEAR_DEPTH,1,0);
         context->OMSetRenderTargets(1,&target,depthView.Get()); context->OMSetDepthStencilState(depthState.Get(),0);
@@ -1125,10 +1308,32 @@ bool EddieLobby::readRenderedUi(uint64_t epoch,uint64_t sourceFrame,uint64_t pos
     return true;
 }
 bool EddieLobby::ready() const {return impl_->loaded;}
+const std::string& EddieLobby::openingNote() const {return impl_->openingNote;}
+const char* EddieLobby::openingPhase() const {
+    static const char* const names[]{"album lands","film hands","waiting for your hands","lifting out","your hands","album opens","gatefold","pulled in","stage lights","done"};
+    return names[impl_->show.phase];
+}
+bool EddieLobby::openingHolds() const {return impl_->show.active();}
+unsigned EddieLobby::openingCue(unsigned hand) const {return hand<2?impl_->showCues[hand]:0;}
+bool EddieLobby::watch(bool film,float aspect,float seconds,bool wide) {
+    auto& p=*impl_;static const bool allowed=Impl::preference("BLVR_MOVIE_ROOM",1,0,1)>.5f;
+    p.seat.update(film&&allowed&&p.loaded&&p.latched,seconds);
+    if(aspect>.1f) {
+        p.filmCrop=wide&&aspect<16.f/9?aspect/(16.f/9):1.f;
+        p.filmAspect=aspect/p.filmCrop;
+    }
+    if(p.seat.sat){p.weaponBeforeFilm=p.selected;p.seatPending=true;}
+    if(p.seat.left){p.selected=p.weaponBeforeFilm;p.lastSelectionButtons=~0u;p.pendingSelection=0;p.pressUntil=0;p.chestLatched=false;}
+    return p.seat.active();
+}
+bool EddieLobby::watching() const {return impl_->seat.active();}
+bool EddieLobby::satDown() const {return impl_->seat.sat;}
+bool EddieLobby::returned() const {return impl_->seat.left;}
 bool EddieLobby::confirming() const {return impl_->clock<impl_->pressUntil;}
-unsigned EddieLobby::selectedWeapon() const {return impl_->selected;}
+unsigned EddieLobby::selectedWeapon() const {return impl_->seat.active()?impl_->weaponBeforeFilm:impl_->selected;}
 unsigned EddieLobby::physicalAction() const {return impl_->clock<impl_->actionPulseUntil?impl_->pulseAction:0u;}
 bool EddieLobby::fretting() const {return impl_->guitarHeld;}
+bool EddieLobby::shoulderReach() const {return impl_->reach.blocking;}
 unsigned EddieLobby::fretNote() const {return impl_->fingerNote;}
 unsigned EddieLobby::shoulderCue(unsigned hand) const {return hand<2?impl_->shoulderCue[hand]:0;}
 float EddieLobby::strokeStrength() const {return impl_->strokeStrength;}
@@ -1258,6 +1463,17 @@ bool EddieLobby::initialize(ID3D11Device* device,ID3D11DeviceContext* context,co
         p.roomIndexCount=static_cast<unsigned>(room.indices.size());
         p.medallion=roomArtwork(device,context,directory.parent_path().parent_path()/"assets/room/iron-medallion.png");
         p.stoneMaterial=roomArtwork(device,context,directory.parent_path().parent_path()/"assets/room/basalt.png");
+        p.contactPalette=buffer(device,D3D11_BIND_CONSTANT_BUFFER,nullptr,sizeof(p.skin));
+        p.showData=directory/"opening";std::string note;
+        p.stage.load(device,context,p.showData,directory.parent_path().parent_path()/"assets/room",note);
+        bool traced=false;
+        if(p.stage.filmsReady()) {
+            std::ifstream pose(p.showData/"pose.bin",std::ios::binary);
+            traced=static_cast<bool>(pose.read(reinterpret_cast<char*>(p.filmedPose),sizeof(p.filmedPose)));
+            if(traced)p.prepareLaidHand();else note="filmed hand pose missing; run scripts/import_opening.py";
+        }
+        p.showPending=traced&&Impl::preference("BLVR_OPENING_FILM",1,0,1)>.5f;p.showSound=true;
+        p.openingNote=p.stage.ready()?(note.empty()?"album film and concert stage ready":"concert stage ready; "+note):"using the plain room: "+note;
         p.loaded=true;failure.clear();return true;
     } catch(const std::exception& e) {failure=e.what();return false;}
 }
@@ -1269,6 +1485,7 @@ bool EddieLobby::visualTest(const std::filesystem::path& assets,const std::files
         ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> context;D3D_FEATURE_LEVEL level{};
         check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&device,&level,&context),"Rig test device");
         EddieLobby lobby;if(!lobby.initialize(device.Get(),context.Get(),assets,failure))return false;
+        lobby.impl_->showPending=lobby.impl_->showSound=false;
         lobby.impl_->guitarPlacementFile.clear(); // deterministic fixture, no player calibration writes
         std::filesystem::create_directories(output);
         constexpr unsigned width=1200,height=1000;
@@ -1936,5 +2153,131 @@ bool EddieLobby::visualTest(const std::filesystem::path& assets,const std::files
         UnmapViewOfFile(uiHistory);CloseHandle(uiMapping);
         failure.clear();return true;
     }catch(const std::exception& e){failure=e.what();return false;}
+}
+
+bool EddieLobby::openingTest(const std::filesystem::path& assets,const std::filesystem::path& output,std::string& failure) {
+    // Plays the whole opening with a scripted player and writes a still of each
+    // moment, so the hand line-up and lighting can be judged by eye.
+    try {
+        ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> context;
+        if(FAILED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context)))
+            check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,device.ReleaseAndGetAddressOf(),nullptr,context.ReleaseAndGetAddressOf()),"Opening test device");
+        EddieLobby lobby;if(!lobby.initialize(device.Get(),context.Get(),assets,failure))return false;
+        auto& p=*lobby.impl_;p.showSound=false;p.guitarPlacementFile.clear();
+        if(!p.stage.filmsReady()||p.handOf.empty())throw std::runtime_error("Opening data: "+p.openingNote);
+        p.showPending=true;std::filesystem::create_directories(output);
+        constexpr unsigned width=1280,height=1100;
+        D3D11_TEXTURE2D_DESC desc{};desc.Width=width;desc.Height=height;desc.MipLevels=desc.ArraySize=1;
+        desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;desc.SampleDesc.Count=1;desc.BindFlags=D3D11_BIND_RENDER_TARGET;
+        ComPtr<ID3D11Texture2D> target,staging;ComPtr<ID3D11RenderTargetView> rtv;
+        check(device->CreateTexture2D(&desc,nullptr,&target),"Opening test color");check(device->CreateRenderTargetView(target.Get(),nullptr,&rtv),"Opening test RTV");
+        desc.BindFlags=0;desc.Usage=D3D11_USAGE_STAGING;desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;check(device->CreateTexture2D(&desc,nullptr,&staging),"Opening test readback");
+        blvr_xr_bridge::PoseBridge frame{};frame.flags=blvr_xr_bridge::PoseBridgeHmdValid;frame.hmdPose.position[1]=1.7f;frame.hmdPose.orientation[3]=1;
+        unsigned number=0;constexpr float step=1.f/60;
+        const auto advance=[&](float pitch,float yaw,const XMFLOAT3& reach,float lean) {
+            // reach: how far each hand is from its filmed twin; lean: roll of the wrists.
+            XMStoreFloat4(reinterpret_cast<XMFLOAT4*>(frame.hmdPose.orientation),XMQuaternionRotationMatrix(XMMatrixRotationX(pitch)*XMMatrixRotationY(yaw)));
+            ++frame.frameId;
+            for(int hand=0;hand<2;++hand) {
+                auto& c=frame.controllers[hand];c.activeFlags=blvr_xr_bridge::ControllerGripPose|blvr_xr_bridge::ControllerAimPose;
+                if(!p.latched)continue;
+                const float side=hand?1.f:-1.f;
+                const XMMATRIX palmPose=XMMatrixRotationZ(side*lean)*XMMatrixTranslation(side*AlbumOpening::PalmX-side*reach.x,.03f+reach.y,AlbumOpening::PalmZ+reach.z)*
+                    Impl::tableRoom()*p.roomToWorld();
+                const XMMATRIX grip=XMMatrixInverse(nullptr,p.palmOffset(hand))*palmPose;
+                XMFLOAT3 at;XMStoreFloat3(&at,grip.r[3]);c.gripPose.position[0]=at.x;c.gripPose.position[1]=at.y;c.gripPose.position[2]=at.z;
+                XMStoreFloat4(reinterpret_cast<XMFLOAT4*>(c.gripPose.orientation),XMQuaternionRotationMatrix(grip));c.aimPose=c.gripPose;
+            }
+            lobby.update(frame,step);
+        };
+        const auto still=[&](const char* name) {
+            XrView view{XR_TYPE_VIEW};view.fov={-.82f,.82f,.74f,-.74f};std::memcpy(&view.pose.orientation,frame.hmdPose.orientation,16);std::memcpy(&view.pose.position,frame.hmdPose.position,12);
+            lobby.render(rtv.Get(),width,height,view,nullptr);context->CopyResource(staging.Get(),target.Get());
+            D3D11_MAPPED_SUBRESOURCE mapped{};check(context->Map(staging.Get(),0,D3D11_MAP_READ,0,&mapped),"Opening test map");
+            std::ofstream image(output/("opening-"+std::string(number<10?"0":"")+std::to_string(number)+"-"+name+".ppm"),std::ios::binary);++number;
+            image<<"P6\n"<<width<<' '<<height<<"\n255\n";std::vector<char> row(width*3);
+            for(unsigned y=0;y<height;++y) {
+                const auto* line=static_cast<const char*>(mapped.pData)+static_cast<size_t>(y)*mapped.RowPitch;
+                for(unsigned x=0;x<width;++x)std::memcpy(row.data()+x*3,line+x*4,3);
+                image.write(row.data(),static_cast<std::streamsize>(row.size()));
+            }
+            context->Unmap(staging.Get(),0);
+        };
+        const auto run=[&](AlbumOpening::Phase until,float limit,float pitch,const XMFLOAT3& reach,float lean) {
+            for(float t=0;p.show.phase!=until;t+=step){if(t>limit)throw std::runtime_error(std::string("Opening stalled at: ")+lobby.openingPhase());advance(pitch,0,reach,lean);}
+        };
+        const XMFLOAT3 away{.05f,.30f,.16f},down{.02f,.012f,.02f};
+        advance(-.85f,0,away,0);advance(-.85f,0,away,0);
+        for(int i=0;i<120;++i)advance(-.85f,0,away,0);
+        still("album-lands");
+        run(AlbumOpening::Invite,14,-.85f,away,0);for(int i=0;i<70;++i)advance(-.85f,0,away,0);
+        still("waiting");
+        run(AlbumOpening::Lifting,4,-.85f,down,0);still("bound");
+        // A person lifts at their own pace: about a second and a half here.
+        constexpr int lift=90;
+        for(int i=0;i<=lift;++i) {
+            const float t=AlbumOpening::smooth(static_cast<float>(i)/lift);
+            advance(-.85f+.12f*t,0,{down.x,down.y+.19f*t,down.z},-.35f*t);
+            if(i==22)still("lift-a");if(i==36)still("lift-b");if(i==50)still("lift-c");if(i==66)still("lift-d");
+        }
+        for(int i=0;i<150&&p.show.phase==AlbumOpening::Lifting;++i) {
+            advance(-.73f,0,{down.x,down.y+.19f,down.z},-.35f);
+            if(i==20)still("ember-a");if(i==55)still("ember-b");if(i==85)still("ember-c");
+        }
+        for(int i=0;i<60;++i)advance(-.80f,0,{down.x,down.y+.19f,down.z},-.35f);
+        still("yours");
+        run(AlbumOpening::Opening,3,-.85f,{.24f,.015f,-.02f},0);
+        for(int i=0;i<30;++i)advance(-.80f,0,away,0);
+        still("opening");run(AlbumOpening::Zoom,4,-.7f,away,0);still("gatefold");
+        for(int i=0;i<230&&p.show.phase==AlbumOpening::Zoom;++i) {
+            const float look=-.7f+.7f*AlbumOpening::smooth(static_cast<float>(i)/110);
+            advance(look,0,away,0);if(i==60)still("pull-a");if(i==115)still("pull-b");if(i==190)still("pull-c");
+        }
+        for(int i=0;p.show.active()&&i<300;++i) {
+            advance(0,0,away,0);
+            if(i==10)still("dark");if(i==25)still("beat-1");if(i==69)still("beat-2");if(i==111)still("beat-3");
+        }
+        if(p.show.active())throw std::runtime_error("Opening never finished");
+        for(int i=0;i<120;++i)advance(0,0,away,0);
+        still("stage");
+        const float turns[]{.75f,1.57f,3.14f,-.75f};const char* const names[]{"stage-left","stage-side","stage-behind","stage-right"};
+        for(int i=0;i<4;++i){for(int j=0;j<5;++j)advance(0,turns[i],away,0);still(names[i]);}
+        for(int j=0;j<5;++j)advance(-.6f,0,away,0);
+        still("stage-down");
+        // Out of the room, then a story film sits the player down again.
+        for(int i=0;i<5;++i){lobby.watch(false,16.f/9,step);advance(-.15f,0,away,0);}
+        p.selected=1;
+        const auto film=[&](bool on,int frames,float pitch,const XMFLOAT3& hands){for(int i=0;i<frames;++i){lobby.watch(on,16.f/9,step);advance(pitch,0,hands,0);}};
+        const int sit=static_cast<int>(MovieSeat::SitTime/step+.5f),back=static_cast<int>(MovieSeat::ReturnTime/step+.5f);
+        film(true,sit/6,-.05f,away);still("film-a");film(true,sit/3,-.05f,away);still("film-b");
+        film(true,sit,-.05f,away);still("film-seat");
+        if(!lobby.watching()||p.selected||lobby.selectedWeapon()!=1)throw std::runtime_error("The film seat lost track of Eddie's weapon");
+        film(true,30,-.75f,away);still("film-hands");
+        {
+            // Graphics time for one frame of both eyes in the seat. The best
+            // of many is the one other programs on the card disturbed least.
+            film(true,2,-.05f,away);
+            ComPtr<ID3D11Query> clocks,begin,end;const D3D11_QUERY_DESC span{D3D11_QUERY_TIMESTAMP_DISJOINT,0},stamp{D3D11_QUERY_TIMESTAMP,0};
+            check(device->CreateQuery(&span,&clocks),"Opening timer");check(device->CreateQuery(&stamp,&begin),"Opening timer");check(device->CreateQuery(&stamp,&end),"Opening timer");
+            XrView view{XR_TYPE_VIEW};view.fov={-.82f,.82f,.74f,-.74f};std::memcpy(&view.pose.orientation,frame.hmdPose.orientation,16);std::memcpy(&view.pose.position,frame.hmdPose.position,12);
+            std::vector<double> ms;
+            for(int i=0;i<60;++i) {
+                film(true,1,-.05f,away);context->Begin(clocks.Get());context->End(begin.Get());
+                for(int eye=0;eye<2;++eye)lobby.render(rtv.Get(),width,height,view,nullptr);
+                context->End(end.Get());context->End(clocks.Get());context->Flush();
+                D3D11_QUERY_DATA_TIMESTAMP_DISJOINT rate{};UINT64 from=0,to=0;
+                while(context->GetData(clocks.Get(),&rate,sizeof(rate),0)==S_FALSE)Sleep(0);
+                while(context->GetData(begin.Get(),&from,sizeof(from),0)==S_FALSE)Sleep(0);
+                while(context->GetData(end.Get(),&to,sizeof(to),0)==S_FALSE)Sleep(0);
+                if(!rate.Disjoint&&rate.Frequency)ms.push_back(1000.0*static_cast<double>(to-from)/static_cast<double>(rate.Frequency));
+            }
+            std::sort(ms.begin(),ms.end());
+            if(!ms.empty())std::printf("Film seat: %.1f ms of graphics time per frame at best, %.1f typical (two eyes, %u x %u)\n",ms.front(),ms[ms.size()/2],width,height);
+        }
+        film(false,back/3,-.4f,away);still("film-return-a");film(false,back/3,-.2f,away);still("film-return-b");
+        film(false,back,0,away);
+        if(lobby.watching()||p.selected!=1)throw std::runtime_error("Leaving the film seat did not give the axe back");
+        failure.clear();return true;
+    } catch(const std::exception& error) {failure=error.what();return false;}
 }
 }

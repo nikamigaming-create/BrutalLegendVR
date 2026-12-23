@@ -10,6 +10,8 @@ void CameraHook_Shutdown();
 void CameraHook_OnPresent();
 bool CameraHook_IsActive();
 bool CameraHook_IsCinematic();
+// The game's own pause menu is up, over the world or over a paused film.
+bool CameraHook_IsPaused();
 bool CameraHook_CanPaceRenderQueue();
 bool CameraHook_IsStereoRender();
 bool CameraHook_GetViewMatrix(float outMatrix[16]);

@@ -263,6 +263,25 @@ inline bool AttachedUiInteractionSelfTest(std::string& failure) {
         }
     auto vignette=pixels;
     for(size_t i=3;i<vignette.size();i+=4)vignette[i]=(std::max)(vignette[i],uint8_t(103));
+    std::vector<uint8_t> loading(720*720*4,0);
+    for(size_t i=3;i<loading.size();i+=4)loading[i]=255;
+    if(!coversWholeView(loading.data(),720,720)||coversWholeView(vignette.data(),1280,720)||coversWholeView(pixels.data(),1280,720)) {
+        failure="loading screen was confused with a menu or solo";return false;
+    }
+    {
+        // A tutorial card low on the left of the game's canvas: while the world
+        // waits for it, it must stand ahead of the player at a readable size.
+        std::vector<uint8_t> card(1280*720*4,0);
+        for(unsigned y=430;y<600;++y)for(unsigned x=90;x<560;++x)card[(size_t(y)*1280+x)*4+3]=235;
+        const auto asked=layoutAttachedUi(card.data(),1280,720,blvr_ui_bridge::LoadingCover);
+        if(asked.size()!=1||!asked[0].ahead||asked[0].width<.65f||asked[0].height<.2f||
+           std::fabs(asked[0].localOffset.x)>.7f||std::fabs(asked[0].localOffset.y)>.5f) {
+            failure="a card the game is waiting on is not in front of the player";return false;
+        }
+        for(const uint32_t other:{0u,static_cast<uint32_t>(blvr_ui_bridge::PauseMenu)|blvr_ui_bridge::LoadingCover})
+            for(const auto& panel:layoutAttachedUi(card.data(),1280,720,other))
+                if(panel.ahead){failure="ordinary information left the arm";return false;}
+    }
     const auto notes=layoutAttachedUi(vignette.data(),1280,720,blvr_ui_bridge::SoloNotes);
     if(notes.size()!=1||notes[0].mount!=GuitarHeadstock||notes[0].uv.x<.2f||notes[0].uv.w>.4f||notes[0].width<.7f) {
         failure="native solo vignette shrank the headstock note track";return false;

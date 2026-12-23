@@ -1799,12 +1799,15 @@ static uint32_t ReadNativePauseUiFlags() {
                 if(!info||*reinterpret_cast<const unsigned*>(info+8)!=5)continue;
             } else if(*reinterpret_cast<const unsigned*>(object+0x38)<5)continue;
             const auto manager=*reinterpret_cast<const uint8_t* const*>(candidate+0x14);
-            return manager&&*reinterpret_cast<const unsigned*>(manager+0x8e4)==2
-                ? blvr_ui_bridge::PauseMenu:0u;
+            if(!manager)return 0;
+            return (*reinterpret_cast<const unsigned*>(manager+0x8e4)==2?blvr_ui_bridge::PauseMenu:0u)|
+                (*reinterpret_cast<const unsigned*>(manager+0x910)?blvr_ui_bridge::LoadingCover:0u);
         }
     } __except(EXCEPTION_EXECUTE_HANDLER) {}
     return 0;
 }
+
+bool CameraHook_IsPaused() {return (ReadNativePauseUiFlags()&blvr_ui_bridge::PauseMenu)!=0;}
 
 static void __stdcall Hook_FlashFinish(void* renderer) {
     // Capture the display-list target before native state-block restoration.
@@ -1813,7 +1816,8 @@ static void __stdcall Hook_FlashFinish(void* renderer) {
         const uint32_t soloFlags = GetTickCount() - static_cast<DWORD>(g_SoloUiTick) < 500u
             ? static_cast<uint32_t>(g_SoloUiFlags) : 0u;
         VideoCapture_CaptureNativeUi(BLVR_GetD3D9Device(),g_StereoSourceFrame,
-            soloFlags|ReadNativeBuildUiFlags()|ReadNativePauseUiFlags());
+            soloFlags|ReadNativeBuildUiFlags()|ReadNativePauseUiFlags()|
+            BLVR::PlayerViewRig_MissingWeapons());
     }
     g_OriginalFlashFinish(renderer);
 }

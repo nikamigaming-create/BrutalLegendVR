@@ -277,6 +277,7 @@ uintptr_t __cdecl HookBuild(void* state, const void* record, int mask, int conte
         touch.hostAccept=rightActive&&(right.activeFlags&HostAcceptMetadata)!=0;
         touch.hostConfirm=rightActive&&(right.activeFlags&HostConfirmMetadata)!=0;
         touch.hostSayings=(right.activeFlags&HostSayingsMetadata)!=0;
+        touch.shoulderReach=(right.activeFlags&ShoulderReachMetadata)!=0;
         // Selection and native UI/driving context survive a lost hand, but
         // generated button pulses must release with their source controller.
         touch.weapon=right.reserved[0];touch.physical=rightActive?right.reserved[1]:0;

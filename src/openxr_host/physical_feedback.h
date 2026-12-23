@@ -33,6 +33,31 @@ struct ShoulderGrab {
     }
 };
 
+// Both grips are the Earthshaker chord, yet a player gripping the axe squeezes
+// the other hand to take the guitar off their shoulder. Reaching wins, and the
+// chord stays quiet afterwards until one of the grips has been let go.
+struct ShoulderReach {
+    bool blocking=false;
+    bool update(const ShoulderGrab (&grabs)[2],bool bothGrips) {
+        bool reaching=false;
+        for(const auto& grab:grabs)reaching=reaching||grab.inside||grab.armed;
+        blocking=reaching||(blocking&&bothGrips);
+        return blocking;
+    }
+};
+
+// A weapon Eddie has not been given cannot be drawn, held, swung or felt. The
+// short delay keeps one unsettled frame from knocking a weapon out of his hand.
+struct OwnedWeapons {
+    static constexpr float Settle=.4f;
+    float absent[2]{};
+    void update(bool axeMissing,bool guitarMissing,float dt) {
+        absent[0]=axeMissing?absent[0]+dt:0;absent[1]=guitarMissing?absent[1]+dt:0;
+    }
+    bool has(unsigned weapon) const {return !weapon||weapon>2||absent[weapon-1]<Settle;}
+    unsigned allow(unsigned weapon) const {return has(weapon)?weapon:0u;}
+};
+
 // Decides when a tracked axe stroke is a committed blow. Inputs are per-frame
 // deltas in metres, in a yaw-only head frame: +X right, +Y up, +Z behind.
 // Travel leaks away over a quarter second, so waving the axe about or creeping

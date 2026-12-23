@@ -1,6 +1,9 @@
 #include "../src/openxr_host/physical_feedback.h"
+#include "../src/openxr_host/movie_seat.h"
 #include "../src/openxr_host/axe_weight.h"
 #include "../src/openxr_host/sayings_wheel.h"
+#include "../src/openxr_host/album_opening.h"
+#include <limits>
 #include <iostream>
 #include <stdexcept>
 using namespace blvr_xr_host;
@@ -74,6 +77,54 @@ int main() {
             check(step(-.4f,0)==0,"released grab draws later");
             check(grab.update(-x,-.16f,.08f,1,true,true,hand,0)==0,"opposite shoulder equips");
             check(step(NAN,1)==0&&!grab.ready,"invalid shoulder coordinate survives");
+        }
+        for(float rate:{45.f,72.f,90.f,120.f}) {
+            MovieSeat seat;const float dt=1/rate;int sat=0,left=0;float last=1;bool smooth=true;
+            const auto run=[&](bool film,float seconds) {
+                for(int i=0;i<static_cast<int>(seconds/dt+.5f);++i) {
+                    const float before=seat.active()?seat.pull():1;seat.update(film,dt);sat+=seat.sat;left+=seat.left;
+                    const float now=seat.active()?seat.pull():1;smooth=smooth&&std::fabs(now-before)<.09f;last=now;
+                }
+            };
+            run(false,1);check(!sat&&!seat.active()&&seat.eddie()==1,"seat opens without a film");
+            run(true,2);check(sat==1&&last==0&&seat.eddie()==0,"film does not reach its seat");
+            run(false,.3f);run(true,.3f);run(false,.2f);run(true,2);
+            check(sat==1&&!left&&last==0,"a gap between two films throws the player out");
+            run(false,2);check(left==1&&!seat.active()&&seat.eddie()==1,"film end does not return to Eddie");
+            run(true,.2f);run(false,1);check(sat==2&&left==2,"skipped film strands the player");
+            check(smooth,"film transition jumps");
+            seat.update(true,NAN);seat.update(true,9);check(seat.level<.1f,"stall skips the film transition");
+        }
+        {
+            // A new game: Eddie has neither weapon until he picks them up.
+            OwnedWeapons owned;
+            for(int i=0;i<90;++i)owned.update(true,true,1.f/90);
+            check(owned.allow(1)==0&&owned.allow(2)==0,"a weapon Eddie never picked up can be drawn");
+            check(owned.allow(0)==0&&owned.has(0),"empty hands count as a missing weapon");
+            owned.update(false,true,1.f/90);
+            check(owned.allow(1)==1&&owned.allow(2)==0,"picking up the axe does not free only the axe");
+            owned.update(true,true,1.f/90);
+            check(owned.allow(1)==1,"one unsettled frame knocks the axe out of his hand");
+        }
+        {
+            // Right hand already gripping the axe; left takes the guitar.
+            ShoulderGrab grabs[2];ShoulderReach reach;
+            const auto frame=[&](float z,float left,float right) {
+                const bool blocked=reach.update(grabs,left>.65f&&right>.65f);
+                const bool chord=!blocked&&left>.65f&&right>.65f;
+                grabs[0].update(-.23f,-.16f,z,left,true,!chord,0,1);
+                grabs[1].update(.3f,-.4f,-.5f,right,true,!chord,1,1);
+                return chord;
+            };
+            bool fired=false;
+            fired|=frame(-.4f,0,1);fired|=frame(.08f,0,1);fired|=frame(.08f,1,1);
+            check(grabs[0].cue==2,"axe grip blocks taking the guitar");
+            fired|=frame(-.1f,1,1);fired|=frame(-.4f,1,1);
+            check(grabs[0].cue==3,"axe grip blocks drawing the guitar");
+            for(int i=0;i<90;++i)fired|=frame(-.4f,1,1);
+            check(!fired,"drawing with both hands closed fires an Earthshaker");
+            frame(-.4f,0,1);
+            check(frame(-.4f,1,1),"deliberate Earthshaker lost after a draw");
         }
         for(float rate:{45.f,72.f,90.f,120.f}) {
             // Handle and blade tip as points on one lever, eased like an arm.
@@ -168,6 +219,60 @@ int main() {
         check(contact.update(.6f,1200)>.5f&&contact.update(.6f,1210)==0,"landed blow is missed or repeats");
         contact.update(0,1220);check(contact.update(.6f,1230)==0,"one attack lands twice");
         contact.update(0,1240);contact.attacked(1250);check(contact.update(.6f,1950)==0,"late rumble is an impact");
+        {
+            // The album opening, played by people rather than by a robot.
+            using Album=AlbumOpening;constexpr float dt=1.f/72;
+            using Pair=std::array<Album::Input,2>;
+            const auto palms=[](float dx,float dz,float left,float right) {
+                Pair p;p[0]={true,-Album::PalmX+dx,Album::PalmZ+dz,left};p[1]={true,Album::PalmX+dx,Album::PalmZ+dz,right};return p;
+            };
+            const auto until=[&](Album& a,Album::Phase phase,const Pair& p,float limit,bool skip=false) {
+                float t=0;for(;a.phase!=phase&&t<limit;t+=dt)a.update(dt,p,skip);return t;
+            };
+            const Pair away=palms(0,.2f,.35f,.35f);
+            Album a;check(!a.active()&&a.power(0)==1&&a.power(2)==1,"a stage without an opening is dark");
+            a.start();until(a,Album::Invite,away,12);
+            check(a.phase==Album::Invite,"film never reaches the hands");
+            for(float t=0;t<5;t+=dt)a.update(dt,away,false);
+            check(a.phase==Album::Invite,"hands bind while still in the air");
+            // Eight centimetres off, one palm on a controller's thickness.
+            const Pair sloppy=palms(.05f,-.06f,.045f,.03f);
+            check(until(a,Album::Lifting,sloppy,2)<.6f,"a loosely placed pair of hands is refused");
+            check((a.cues[0]&Album::CueBound)&&(a.cues[1]&Album::CueBound),"placing hands is not felt");
+            for(int i=0;i<200;++i)a.update(dt,palms(.05f+.004f*std::sin(i*.3f),-.06f,.045f+.004f*std::sin(i*.4f),.03f),false);
+            check(a.hands[0].follow==0&&a.hands[1].follow==0,"a resting tremor peels the hands");
+            // A slow four-second lift, with a wobble back down in the middle.
+            float highest=0;bool peeled=false,reversed=false;
+            for(float t=0;t<4;t+=dt) {
+                const float y=.045f+.16f*Album::smooth(t/4)-.03f*std::exp(-(t-2)*(t-2)*20);
+                a.update(dt,palms(.05f,-.06f,y,y-.015f),false);
+                reversed=reversed||a.hands[0].follow<highest;highest=a.hands[0].follow;peeled=peeled||(a.cues[0]&Album::CuePeel);
+            }
+            check(peeled&&!reversed&&highest==1,"a slow lift does not peel smoothly to the end");
+            check(until(a,Album::Cover,palms(.05f,-.06f,.21f,.20f),3)<2.5f,"hands never become Eddie's");
+            check(a.handsYours(),"hands are not handed over");
+            Pair touch=away;for(int i=0;i<40;++i)a.update(dt,touch,false);
+            touch[1]={true,.06f,.05f,.03f};a.update(dt,touch,false);
+            check(a.phase==Album::Opening&&(a.cues[1]&Album::CueTouch),"touching the album does not open it");
+            until(a,Album::Arrive,away,10);check(a.phase==Album::Arrive&&a.power(0)==0&&a.power(2)==0,"stage is lit before the first beat");
+            unsigned beats=0;float previous=0;bool ordered=true;
+            for(int i=0;i<600&&a.active();++i){a.update(dt,away,false);if(a.cues[0]&Album::CueBeat)++beats;
+                ordered=ordered&&!(a.power(2)>0&&a.power(1)<=0)&&!(a.power(1)>0&&a.power(0)<=0);previous=a.power(2);}
+            check(beats==3&&ordered&&!a.active()&&previous>=1,"boom, boom, boom does not land in order");
+            // Skipping from anywhere lands on the same stage.
+            Album quick;quick.start();quick.update(dt,away,true);check(quick.phase==Album::Arrive&&quick.handsYours(),"trigger does not skip");
+            // A desk in the way and arms that cannot reach: still never stuck.
+            Album stuck;stuck.start();until(stuck,Album::Invite,away,12);
+            check(until(stuck,Album::Lifting,palms(.25f,.2f,.40f,.40f),30)<19,"someone who cannot reach is trapped at the table");
+            // One controller asleep after binding: the free hand brings it along.
+            Album lost;lost.start();until(lost,Album::Invite,away,12);until(lost,Album::Lifting,palms(0,0,.02f,.02f),2);
+            Pair one=palms(0,0,.25f,.25f);one[0].tracked=false;
+            check(until(lost,Album::Cover,one,20)<14,"a sleeping controller strands the opening");
+            check(until(lost,Album::Opening,away,20)<13,"an untouched album waits for ever");
+            // A stall or a bad clock cannot jump the story.
+            Album stall;stall.start();stall.update(3,away,false);stall.update(std::numeric_limits<float>::quiet_NaN(),away,false);
+            check(stall.phase==Album::Lay&&stall.time==0,"a loading hitch skips the film");
+        }
         FeedbackPulse pulse;pulse.trigger(.8f,100,100);
         check(pulse.sample(99)==0&&pulse.sample(100)==.8f,"haptic start");
         check(pulse.sample(150)>.2f&&pulse.sample(150)<.8f,"haptic decay");

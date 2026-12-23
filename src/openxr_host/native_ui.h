@@ -19,7 +19,7 @@ public:
         last_ = {};
         latest_ = {};
         textureWidth_=textureHeight_=0;
-        retainedPauseControls_=false;
+        retainedPauseControls_=false;solid_=false;
         panels_.clear();
     }
     ID3D11ShaderResourceView* update(ID3D11Device* device,
@@ -85,6 +85,7 @@ public:
             }
             context->UpdateSubresource(texture_.Get(), 0, nullptr, pixels_.data(), header.rowBytes, 0);
             last_ = header;
+            solid_ = coversWholeView(pixels_.data(),header.width,header.height);
             retainedPauseControls_=paused;
             panels_ = layoutAttachedUi(pixels_.data(),header.width,header.height,header.flags);
             return view_.Get();
@@ -99,6 +100,15 @@ public:
         const uint64_t now=GetTickCount64();
         return now>=latest_.tickMs && now-latest_.tickMs<500 ? latest_.flags : 0;
     }
+    // The game is loading behind an opaque screen. That belongs in front of the
+    // player, never on a wrist with a half-loaded world still showing.
+    bool covering() const {
+        constexpr uint32_t menus=blvr_ui_bridge::PauseMenu|blvr_ui_bridge::SoloRadial|
+            blvr_ui_bridge::SoloNotes|blvr_ui_bridge::BuildRadial;
+        return solid_&&(flags()&blvr_ui_bridge::LoadingCover)&&!(flags()&menus);
+    }
+    // The world is stopped until the player answers the card on screen.
+    bool asking() const {return !solid_&&!panels_.empty()&&panels_.front().ahead&&stoppedForCard(flags());}
     const std::vector<AttachedUiPanel>& panels() const { return panels_; }
 private:
     HANDLE handle_ = nullptr;
@@ -106,7 +116,7 @@ private:
     blvr_ui_bridge::Header last_{};
     blvr_ui_bridge::Header latest_{};
     uint32_t textureWidth_=0,textureHeight_=0;
-    bool retainedPauseControls_=false;
+    bool retainedPauseControls_=false,solid_=false;
     std::vector<uint8_t> pixels_;
     std::vector<AttachedUiPanel> panels_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> texture_;

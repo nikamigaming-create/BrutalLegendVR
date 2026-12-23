@@ -1165,7 +1165,8 @@ static bool PublishEyePair(
         : BlvrFrameTransport::PresentationMode::WorldStereo;
     g_BlvrFrameDescriptor->uiEye = 0u;
     g_BlvrFrameDescriptor->uiReasonFlags = uiQuad
-        ? (CameraHook_IsCinematic() ? BlvrFrameTransport::UiReasonCinematic : 2u) : 0u;
+        ? (CameraHook_IsCinematic() ? BlvrFrameTransport::UiReasonCinematic |
+            (CameraHook_IsPaused() ? BlvrFrameTransport::UiReasonPauseOrMap : 0u) : 2u) : 0u;
     g_BlvrFrameDescriptor->slots[slot].transactionId = transaction;
     if(left.gpu) {
         g_BlvrFrameDescriptor->resourceSetId=gpuResources.resourceSetId;

@@ -1,5 +1,6 @@
 #pragma once
 #include "../bridge/blvr_rig_bridge.h"
+#include "../bridge/blvr_ui_bridge.h"
 
 namespace BLVR {
 // The native chase camera targets the mount while driving. Resolve its rider
@@ -36,6 +37,9 @@ void PlayerViewRig_PublishEffectPose(uint64_t sourceFrame);
 bool PlayerViewRig_ReadEffectBirthPose(uint32_t weapon,uintptr_t actor,uint64_t now,
                                      TrackedWeaponAttachment&);
 void PlayerViewRig_End();
+// blvr_ui_bridge AxeMissing/GuitarMissing, from Eddie's inventory slots. Zero
+// whenever that inventory was not read recently: never deny on a guess.
+uint32_t PlayerViewRig_MissingWeapons();
 bool PlayerViewRig_IsEditedSnapshot(const void* snapshot);
 // Exact matched closed geometry only; native face/hair retain their hidden
 // palette. Available during the current tracked stereo render transaction.

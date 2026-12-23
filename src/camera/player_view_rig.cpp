@@ -44,6 +44,8 @@ float* weaponWorld[2]{};
 float savedWeaponWorld[2][16]{};
 float* editedWeaponWorld[2]{};
 unsigned activeSelectedWeapon=0;
+volatile LONG missingWeapons=0;
+volatile ULONG missingWeaponsTick=0;
 unsigned activeTrackedHands=0;
 void* editedScene=nullptr;
 uint32_t weaponHandles[2]{0xffffffffu,0xffffffffu};
@@ -579,6 +581,12 @@ bool PlayerViewRig_Begin(void* scenePointer,void* actor,float eyeWorld[3],bool m
             auto* table=*reinterpret_cast<uint8_t**>(base+0xb79d8c);
             if(inventory&&table&&Read<void*>(inventory,0x10)==actor) {
                 const unsigned offsets[]{0x20,0x38};
+                LONG missing=0;
+                for(int i=0;i<2;++i)if(Read<unsigned>(inventory,offsets[i])==0xffffffffu)
+                    missing|=static_cast<LONG>(i?blvr_ui_bridge::GuitarMissing:blvr_ui_bridge::AxeMissing);
+                if(InterlockedExchange(&missingWeapons,missing)!=missing)
+                    Log("Eddie's inventory: axe=%d guitar=%d",!(missing&blvr_ui_bridge::AxeMissing),!(missing&blvr_ui_bridge::GuitarMissing));
+                missingWeaponsTick=GetTickCount();
                 for(int i=0;i<2;++i) {
                     const unsigned handle=Read<unsigned>(inventory,offsets[i]);
                     if(handle>=0x100000)continue;
@@ -685,6 +693,10 @@ bool PlayerViewRig_ReadNeckSkin(uint64_t signature,float output[12]) {
     std::memcpy(output,source,sizeof(solvedNeckSkin));return true;
 }
 void PlayerViewRig_SetNeckGeometrySignature(uint64_t signature) {neckGeometrySignature=signature;}
+uint32_t PlayerViewRig_MissingWeapons() {
+    return GetTickCount()-missingWeaponsTick<500u?static_cast<uint32_t>(missingWeapons):0u;
+}
+
 bool PlayerViewRig_ReadWeaponAttachment(uint32_t handle,void* scene,uint64_t poseFrame,
     int64_t displayTime,uint64_t epoch,TrackedWeaponAttachment& output) {
     if(!editedSkin||!editedSnapshot||scene!=editedScene||!poseFrame||!epoch||

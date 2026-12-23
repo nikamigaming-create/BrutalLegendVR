@@ -57,6 +57,9 @@ struct AttachedUiPanel {
     XrVector4f uv{0,0,1,1};
     float width = .66f, height = .37125f;
     XrVector3f localOffset{};
+    // Belongs upright in front of the player: the game has stopped the world
+    // until this card is answered, so it must never hide on a wrist.
+    bool ahead = false;
 };
 
 inline XrVector3f rotateUiVector(const XrQuaternionf& q,const XrVector3f& v) {
@@ -69,8 +72,25 @@ inline XrPosef attachedUiPanelPose(const AttachedUiPanel& panel,const XrPosef& m
     return pose;
 }
 
-// Every gameplay pixel goes to an anatomical/weapon attachment. There is no
-// head-locked or face-centered fallback. Transparent margins are cropped using
+// A loading movie paints the whole canvas solid. Menus, HUD and solo vignettes
+// always leave see-through pixels, so they can never be mistaken for one.
+inline bool coversWholeView(const uint8_t* bgra,uint32_t width,uint32_t height) {
+    if(!bgra||width<16||height<16)return false;
+    unsigned solid=0,samples=0;
+    for(uint32_t y=4;y<height;y+=12)for(uint32_t x=4;x<width;x+=12) {
+        ++samples;solid+=bgra[(size_t(y)*width+x)*4+3]>=250;
+    }
+    return solid*100u>=samples*99u;
+}
+
+// The game stopped the world to show a card (tutorials do this mid-fight).
+inline bool stoppedForCard(uint32_t flags) {
+    return (flags&blvr_ui_bridge::LoadingCover)&&!(flags&(blvr_ui_bridge::PauseMenu|
+        blvr_ui_bridge::SoloRadial|blvr_ui_bridge::SoloNotes|blvr_ui_bridge::BuildRadial));
+}
+
+// Gameplay pixels go to an anatomical/weapon attachment. The one exception is
+// a card the world is waiting on, which stands still ahead of the player. Transparent margins are cropped using
 // alpha, never a color key. Source aspect is retained by each physical panel.
 inline std::vector<AttachedUiPanel> layoutAttachedUi(const uint8_t* bgra,
     uint32_t width,uint32_t height,uint32_t flags) {
@@ -124,7 +144,8 @@ inline std::vector<AttachedUiPanel> layoutAttachedUi(const uint8_t* bgra,
                 if(bgra[(size_t(y)*width+x)*4+3]>32) ++center;
         // Native pause/tutorial cards occupy the central display. Sparse
         // gameplay information stays on the left arm and left palm.
-        const bool popup=center>width*height/16/512;
+        const bool ahead=stoppedForCard(flags);
+        const bool popup=ahead||center>width*height/16/512;
         if(popup) {
             // Native pause combines its controls and distant objectives in
             // one desktop canvas. Empty space between them must not shrink
@@ -158,6 +179,19 @@ inline std::vector<AttachedUiPanel> layoutAttachedUi(const uint8_t* bgra,
             for(size_t i=0;i<output.size();++i) {
                 if(i)centerY-=(output[i-1].height+output[i].height)*.5f+.035f;
                 output[i].localOffset={.20f,centerY,-.30f};
+            }
+            if(ahead) {
+                // One scale for the whole canvas keeps every card's text the
+                // same comfortable size, however small its crop.
+                constexpr float Canvas=1.9f;
+                const float aspect=static_cast<float>(height)/width;
+                for(auto& panel:output) {
+                    panel.ahead=true;
+                    panel.width=Canvas*(panel.uv.z-panel.uv.x);
+                    panel.height=Canvas*aspect*(panel.uv.w-panel.uv.y);
+                    panel.localOffset={Canvas*((panel.uv.x+panel.uv.z)*.5f-.5f),
+                        Canvas*aspect*(.5f-(panel.uv.y+panel.uv.w)*.5f),0};
+                }
             }
         }
         else {

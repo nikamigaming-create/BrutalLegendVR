@@ -46,7 +46,7 @@ def skeleton(path):
     return bones
 
 
-def mesh(path):
+def mesh(path, extent=20):
     data = path.read_bytes()
     assert data[:4] == b'hsem' and data[0x50:0x54] == b'lrtm'
     at = 0x58
@@ -92,7 +92,7 @@ def mesh(path):
         def half(offset, n):
             return np.frombuffer(raw[:, offset:offset+n*2].copy(), dtype='<f2').reshape(nv, n).astype('<f4')
         sub['p'], sub['n'], sub['uv'] = half(position_at, 3), half(normal_at, 3), half(uv_at, 2)
-        assert np.isfinite(sub['p']).all() and np.max(np.abs(sub['p'])) < 20
+        assert np.isfinite(sub['p']).all() and np.max(np.abs(sub["p"])) < extent
         if fmt == 4:
             local = raw[:, :4].copy()
             weights = raw[:, 4:8].astype(np.float32)/255

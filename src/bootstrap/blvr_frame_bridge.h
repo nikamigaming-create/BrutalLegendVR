@@ -46,6 +46,7 @@ enum class PresentationMode : uint32_t {
     UiQuad = 2u,
     WorldMono = 3u,
 };
+constexpr uint32_t UiReasonPauseOrMap = 1u << 0u;
 constexpr uint32_t UiReasonCinematic = 1u << 3u;
 
 #pragma pack(push, 8)

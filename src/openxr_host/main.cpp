@@ -12,6 +12,7 @@
 
 #include "game_bridge.h"
 #include "eddie_lobby.h"
+#include "album_opening.h"
 #include "game_texture_layout.h"
 #include "haptic_bridge.h"
 #include "menu_quad_pose.h"
@@ -695,7 +696,10 @@ public:
                 "Eddie sayings: unavailable; run scripts/import_eddie_sayings.py against the owned installation");
             std::string failure;
             if (eddieLobby_.initialize(device_.Get(),context_.Get(),eddieAssets(),failure))
+            {
                 logger_.write("EddieLobby: loaded owned Eddie mesh, 212-bone rig, axe and guitar");
+                logger_.write("Opening: "+eddieLobby_.openingNote());
+            }
             else
                 logger_.write("EddieLobby: unavailable: "+failure+"; run scripts/build_eddie_rig.py");
         }
@@ -987,6 +991,11 @@ private:
             &context_);
         if (FAILED(result))
             throw std::runtime_error("D3D11CreateDevice failed: " + hresultString(result));
+        // The headset view must stay smooth while anything else shares the
+        // graphics card. A refusal only means ordinary scheduling.
+        ComPtr<IDXGIDevice> scheduling;
+        if(SUCCEEDED(device_.As(&scheduling)))scheduling->SetGPUThreadPriority(7);
+        SetPriorityClass(GetCurrentProcess(),ABOVE_NORMAL_PRIORITY_CLASS);
 
         const std::string adapterNameUtf8 = utf8FromWide(adapterDescription_.Description);
         std::ostringstream message;
@@ -2106,7 +2115,23 @@ private:
                !(frame.flags&blvr_xr_bridge::PoseBridgeHmdValid)||
                !(frame.controllers[1].activeFlags&blvr_xr_bridge::ControllerGripPose))soloInteraction_.reset();
             else soloInteraction_.prepare(frame,nativeUi_.flags(),tick);
-            eddieLobby_.update(frame,seconds,!enteredWorld_,nativeUi_.flags(),nativeDriving_);
+            // A story film sits the player back in the first room as themselves.
+            // Once seated they stay through its pause menu and closing load.
+            const bool flat=gameFrame_&&gameFrame_.presentationMode==blvr_xr_bridge::PresentationMode::UiQuad;
+            const bool cinematic=flat&&(gameFrame_.uiReasonFlags&blvr_xr_bridge::UiReasonCinematic)!=0;
+            const bool filmPaused=cinematic&&(gameFrame_.uiReasonFlags&blvr_xr_bridge::UiReasonPauseOrMap)!=0;
+            const bool film=gameMode_&&enteredWorld_&&(cinematic||(eddieLobby_.watching()&&(flat||loadingCovered_)));
+            const uint32_t filmWidth=gameFrame_?(gameFrame_.contentWidth?gameFrame_.contentWidth:gameFrame_.width):0;
+            const uint32_t filmHeight=gameFrame_?(gameFrame_.contentHeight?gameFrame_.contentHeight:gameFrame_.height):0;
+            const bool watching=eddieLobby_.watch(film,loadingCovered_?16.f/9:filmHeight?static_cast<float>(filmWidth)/filmHeight:0.f,seconds,cinematic&&!filmPaused);
+            if(eddieLobby_.satDown())logger_.write("Film: back in the first room as yourself");
+            if(eddieLobby_.returned())logger_.write("Film: returned to Eddie");
+            if(eddieLobby_.satDown()||eddieLobby_.returned())for(auto& haptic:localHaptics_)haptic.trigger(.7f,tick,120);
+            auto lobbyInput=frame;
+            if(watching&&(!cinematic||filmPaused))for(auto& c:lobbyInput.controllers) {
+                c.thumbstickX=c.thumbstickY=0; // the sticks belong to the menu on the screen
+            }
+            eddieLobby_.update(lobbyInput,seconds,!enteredWorld_||watching,nativeUi_.flags(),nativeDriving_);
             blvr_xr_host::UiMounts mounts{};
             eddieLobby_.exportUiMounts(mounts);
             locatedViewHistory_[frame.frameId%locatedViewHistory_.size()].uiMounts=mounts;
@@ -2120,6 +2145,16 @@ private:
                 logger_.write(message.str());
             }
             if(soloInteraction_.acceptedThisFrame())localHaptics_[1].trigger(.32f,tick,45);
+            for(unsigned hand=0;hand<2;++hand)if(const unsigned cue=eddieLobby_.openingCue(hand)) {
+                using Album=blvr_xr_host::AlbumOpening;
+                if(cue&Album::CueBeat)localHaptics_[hand].trigger(1.f,tick,130);
+                else if(cue&Album::CueTransformed)localHaptics_[hand].trigger(.75f,tick,110);
+                else if(cue&(Album::CuePeel|Album::CueTouch))localHaptics_[hand].trigger(.60f,tick,90);
+                else localHaptics_[hand].trigger(.30f,tick,60);
+            }
+            if(openingPhase_!=eddieLobby_.openingPhase()) {
+                openingPhase_=eddieLobby_.openingPhase();logger_.write(std::string("Opening: ")+openingPhase_);
+            }
             const unsigned weapon=eddieLobby_.selectedWeapon();
             const unsigned physicalAction=eddieLobby_.physicalAction();
             for(unsigned hand=0;hand<2;++hand) {
@@ -2138,6 +2173,7 @@ private:
                 frame.controllers[1].activeFlags|=BLVR::GuitarFretMetadata;
                 frame.controllers[0].reserved[0]=eddieLobby_.fretNote();
             }
+            if(eddieLobby_.shoulderReach())frame.controllers[1].activeFlags|=BLVR::ShoulderReachMetadata;
             static unsigned previousPhysicalAction=0;
             if(physicalAction&&!previousPhysicalAction) {
                 if(physicalAction==1) {
@@ -2174,6 +2210,16 @@ private:
             }
             frame.controllers[1].reserved[0]=weapon;
             frame.controllers[1].reserved[1]=physicalAction;
+            if(eddieLobby_.openingHolds())for(auto& c:frame.controllers) {
+                // The game's own menu waits underneath; it must not hear the
+                // buttons and gestures that belong to the album.
+                c.trigger=c.squeeze=c.thumbstickX=c.thumbstickY=0;c.buttons=0;
+            }
+            // The button under the screen pauses the film and plays it again.
+            if(watching&&eddieLobby_.confirming()&&cinematic) {
+                if(filmPaused)frame.controllers[1].buttons|=blvr_xr_bridge::ControllerSecondaryClick;
+                else frame.controllers[0].buttons|=blvr_xr_bridge::ControllerMenuClick;
+            }
             if (!enteredWorld_)
             {
             // Keep physical channels intact. Publish the selected opening-menu
@@ -2273,7 +2319,7 @@ private:
         sayingsChord_.reset();
         recenterInputs_.reset();
         sayingsBank_.silence();
-        menuQuadLatch_.reset();
+        menuQuadLatch_.reset();cardQuadLatch_.reset();
         for (LocatedViewSample& sample : locatedViewHistory_)
             sample = LocatedViewSample {};
         referenceSpaceChangePending_ = false;
@@ -2396,13 +2442,14 @@ private:
                 lastWorldValid_ = false;
                 soloInteraction_.reset();
                 nativeUiInteraction_.clear();
-                menuQuadLatch_ = {};
+                menuQuadLatch_ = {};cardQuadLatch_ = {};
                 presentationEpoch_ = gameFrame_.producerEpoch;
             }
 
             if (gameFrame_ && gameFrame_.presentationMode==blvr_xr_bridge::PresentationMode::WorldStereo)
                 enteredWorld_=true;
-            const bool rigRoom=gameMode_ && eddieLobby_.ready() && !enteredWorld_;
+            const bool filmRoom=enteredWorld_&&eddieLobby_.watching();
+            const bool rigRoom=gameMode_ && eddieLobby_.ready() && (!enteredWorld_||filmRoom);
             const bool hadControlCard=controlCardView_!=nullptr;
             controlCardView_=!rigRoom && gameFrame_ ? controlCard_.update(device_.Get(),context_.Get(),
                 gameFrame_.producerPid,gameFrame_.producerEpoch):nullptr;
@@ -2414,11 +2461,24 @@ private:
                 && gameFrame_
                 && gameFrame_.presentationMode
                     == blvr_xr_bridge::PresentationMode::UiQuad;
-            const bool quadPresentation = uiQuad;
             const bool hadNativeHud = nativeUiView_ != nullptr;
-            nativeUiView_ = !rigRoom && !quadPresentation && gameFrame_
+            nativeUiView_ = (!rigRoom||filmRoom) && !uiQuad && gameFrame_
                 ? nativeUi_.update(device_.Get(), context_.Get(),
                     gameFrame_.producerPid, gameFrame_.producerEpoch) : nullptr;
+            const bool loadingCover = nativeUiView_ != nullptr && nativeUi_.covering();
+            if(loadingCover!=loadingCovered_) {
+                loadingCovered_=loadingCover;gamePresentationCache_.invalidate();
+                logger_.write(loadingCover?"XRHost: game loading screen shown in front of the player"
+                                          :"XRHost: game loading screen cleared");
+            }
+            const bool asking=nativeUiView_&&!loadingCover&&nativeUi_.asking();
+            const bool wasAsking=cardQuadLatch_.active();
+            cardQuadLatch_.update(asking,referenceSpaceGeneration_,views,1.6f);
+            if(cardQuadLatch_.active()!=wasAsking) {
+                if(!wasAsking)for(auto& haptic:localHaptics_)haptic.trigger(.45f,GetTickCount64(),70);
+                logger_.write(wasAsking?"XRHost: game card answered":"XRHost: game stopped for a card; standing it ahead of the player");
+            }
+            const bool quadPresentation = uiQuad || loadingCover;
             if(hadControlCard!=(controlCardView_!=nullptr)) gamePresentationCache_.invalidate();
             const bool cueVisible=physicalCue_&&GetTickCount64()<physicalCueUntil_;
             const bool redrawHud = hadNativeHud || nativeUiView_ != nullptr || hadControlCard || controlCardView_
@@ -2428,7 +2488,7 @@ private:
                 menuQuadLatch_.active();
             const bool uiQuadPoseReady =
                 menuQuadLatch_.update(
-                    uiQuad,
+                    quadPresentation,
                     referenceSpaceGeneration_,
                     views,
                     1.8f);
@@ -2748,6 +2808,7 @@ private:
 
             if (rigRoom)
             {
+                if(filmRoom)gamePresentationCache_.invalidate();
                 // Current headset/controllers drive this complete 3D scene.
                 // Its hands and menu share one depth buffer and pose generation.
                 for (uint32_t eye=0;eye<EyeCount;++eye)
@@ -2758,7 +2819,7 @@ private:
                     checkXr(xrAcquireSwapchainImage(swapchain.handle,&acquire,&index),"acquire Eddie room");
                     waitForSwapchainImageReady(swapchain.handle,"wait Eddie room");
                     eddieLobby_.render(swapchain.renderTargetViews.at(index).Get(),swapchain.width,swapchain.height,
-                        views[eye],gameFrame_?gameFrame_.eyeViews[gameFrame_.uiEye]:nullptr);
+                        views[eye],loadingCover?nativeUiView_:gameFrame_?gameFrame_.eyeViews[gameFrame_.uiEye]:nullptr);
                     if(physicalCue_&&GetTickCount64()<physicalCueUntil_) {
                         auto* cueTarget=swapchain.renderTargetViews.at(index).Get();
                         context_->OMSetRenderTargets(1,&cueTarget,nullptr);
@@ -2780,18 +2841,19 @@ private:
             {
                 if (quadPoseReady)
                 {
-                    const uint32_t contentWidth=controlCardView_?controlCard_.width():
+                    // The game's interface canvas is square; its art is 16:9.
+                    const uint32_t contentWidth=loadingCover?16u:controlCardView_?controlCard_.width():
                         (gameFrame_.contentWidth?gameFrame_.contentWidth:gameFrame_.width);
-                    const uint32_t contentHeight=controlCardView_?controlCard_.height():
+                    const uint32_t contentHeight=loadingCover?9u:controlCardView_?controlCard_.height():
                         (gameFrame_.contentHeight?gameFrame_.contentHeight:gameFrame_.height);
-                    ID3D11ShaderResourceView* screen=controlCardView_?controlCardView_:
+                    ID3D11ShaderResourceView* screen=loadingCover?nativeUiView_:controlCardView_?controlCardView_:
                         gameFrame_.eyeViews[gameFrame_.uiEye];
                     // Render the world-latched screen into both current eyes.
                     // This keeps head motion live even with a paused source and
                     // works on runtimes whose quad-only preview is incomplete.
                     for(uint32_t eye=0;eye<EyeCount;++eye) {
                         auto& swapchain=swapchains_[eye];
-                        const float screenWidth=(!controlCardView_ &&
+                        const float screenWidth=loadingCover?3.0f:(!controlCardView_ &&
                             (gameFrame_.uiReasonFlags&blvr_xr_bridge::UiReasonCinematic))?3.0f:1.8f;
                         renderStationaryScreen(swapchain,screen,views[eye],menuQuadLatch_.pose(),
                             screenWidth,screenWidth*static_cast<float>(contentHeight)/contentWidth);
@@ -3009,6 +3071,12 @@ private:
             const auto& mounts=activeUiMounts_[hudEyeIndex];
             if(hudEyeIndex==0)showLeftArmStatus_=leftArmHudVisibility_.update(hudEye->pose,mounts,GetTickCount64());
             for(const auto& panel:nativeUi_.panels()) {
+                if(panel.ahead) {
+                    if(cardQuadLatch_.active())
+                        worldQuad_.draw(device_.Get(),context_.Get(),nativeUiView_,*hudEye,
+                            blvr_xr_host::attachedUiPanelPose(panel,cardQuadLatch_.pose()),panel.width,panel.height,panel.uv);
+                    continue;
+                }
                 if(panel.mount==blvr_xr_host::LeftForearm&&!showLeftArmStatus_)continue;
                 if(!(mounts.validMask&(1u<<panel.mount))) continue;
                 worldQuad_.draw(device_.Get(), context_.Get(), nativeUiView_, *hudEye,
@@ -3316,6 +3384,7 @@ private:
     bool nativeDriving_=false;
     unsigned perfActivity_=blvr_perf::UnknownActivity;
     blvr_xr_host::VehicleSteering vehicleSteering_;
+    bool loadingCovered_=false;
     std::array<XrCompositionLayerProjectionView, EyeCount> lastWorldViews_{};
     bool lastWorldValid_ = false;
     bool loggedNativeUi_ = false;
@@ -3339,8 +3408,9 @@ private:
     uint64_t lastHapticRefresh_=0;
     std::array<bool,2> hapticTracked_{};
     blvr_xr_host::PoseBridgePublisher poseBridge_;
-    blvr_xr_host::StationaryMenuQuadLatch menuQuadLatch_;
+    blvr_xr_host::StationaryMenuQuadLatch menuQuadLatch_,cardQuadLatch_;
     blvr_xr_host::EddieLobby eddieLobby_;
+    const char* openingPhase_=nullptr;
     int64_t lastLobbyTick_=0;
     bool enteredWorld_=false;
     blvr_xr_host::GamePresentationCache<PreparedGamePresentation>
@@ -3554,6 +3624,15 @@ int main(int argc, char** argv)
             if (!blvr_xr_host::EddieLobby::visualTest(eddieAssets(),eddieAssets().parent_path()/"eddie-rig-visual",failure))
                 throw std::runtime_error("Eddie visual test: "+failure);
             logger->write("Eddie visual test: rendered owned rig to artifacts/eddie-rig-visual (no OpenXR session)");
+            return 0;
+        }
+
+        if (hasArgument(argc,argv,"--opening-test"))
+        {
+            std::string failure;
+            if (!blvr_xr_host::EddieLobby::openingTest(eddieAssets(),eddieAssets().parent_path()/"eddie-rig-visual",failure))
+                throw std::runtime_error("Opening test: "+failure);
+            logger->write("Opening test: played every moment to artifacts/eddie-rig-visual (no OpenXR session)");
             return 0;
         }
 

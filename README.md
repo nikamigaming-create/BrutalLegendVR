@@ -74,11 +74,14 @@ Supported executable SHA-256:
 | Stage commands | Hold left grip + left stick click; right stick orders, hold A for build wheel, Y fly |
 | Held build wheel | Keep command + A held; right stick selects, right trigger recruits/upgrades the stage, left trigger requests unit research when available, X cancels a queued unit |
 | Pause / recenter | Left Menu / left Menu + right stick click |
+| Story movie | Left Menu pauses, B resumes; B while playing skips when the game allows it |
+| Tutorial card | The game stops until you press B |
 
 Shoulder entry, grabbing, drawing and stowing have distinct vibration cues and
 a short palm-mounted instruction. Release grip after tracking loss before
 trying another draw. Shoulder selection is disabled in cars and modal controls.
 Weapons still require their native campaign unlock; selection does not grant them.
+In a new game Eddie's hands stay empty until he picks up the axe and guitar.
 Physical axe attacks need a real stroke from the arm; wrist flicks, wind-ups and
 slow waving do not count. Blows chain when you reverse, without a pause. The axe
 has adjustable weight and holds briefly on contact. Native combat still
@@ -86,6 +89,21 @@ determines hits, damage and impact rumble.
 Physical guitar strokes trigger the game's own guitar attacks and timed solo
 notes. Their native action supplies the sound; BLVR adds no synthesized guitar
 layer. Picking strength affects vibration, not replacement audio.
+
+Story movies play on the screen in the opening room, with your own hands, and
+hand you back to Eddie when they end. Set `BLVR_MOVIE_ROOM=0` to turn that off.
+Tutorial cards that stop the game stand upright in front of you.
+
+The new opening is prepared from your own installation and needs `ffmpeg` on
+`PATH`. The setup utility does not run this step yet:
+
+```powershell
+python scripts/import_opening.py "D:/SteamLibrary/steamapps/common/BrutalLegend"
+```
+
+The opening, movie room and tutorial cards are in development. They have been
+checked with a simulator, not a headset, and the tutorial card placement has
+only passed its automated check.
 
 The sayings wheel uses eight original Eddie recordings imported from the owned
 English installation. It works in the opening room, gameplay, cars and cutscenes;

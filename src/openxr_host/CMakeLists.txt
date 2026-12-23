@@ -42,6 +42,7 @@ set(BLVR_XR_BUILD_ID "dev" CACHE STRING "Build identity written to the BLVR host
 add_executable(blvr_xr_host
   main.cpp
   eddie_lobby.cpp
+  opening_stage.cpp
   game_bridge.cpp
   haptic_bridge.cpp
   pose_bridge.cpp)
@@ -59,6 +60,9 @@ target_link_libraries(blvr_xr_host PRIVATE
   d3dcompiler
   gdi32
   windowscodecs
+  mfplat
+  mfreadwrite
+  mfuuid
   ole32
   winmm
   dxgi)
