@@ -96,8 +96,13 @@ inline std::string ActionLabel(NativeAction action,const ControlBindings& bindin
 inline std::string CommandChordLabel(const ControlBindings& bindings=ActiveBindings()) {
     return std::string(TouchLabel(bindings.commandGrip))+" + "+TouchLabel(bindings.commandClick);
 }
+struct EarthshakerGrips {bool left,right;};
+inline EarthshakerGrips EarthshakerGripsHeld(const TouchControls& in,const ControlBindings& bindings=ActiveBindings()) {
+    return {TouchValue(in,bindings.earthshakerLeft)>.65f,TouchValue(in,bindings.earthshakerRight)>.65f};
+}
 inline bool EarthshakerHeld(const TouchControls& in,const ControlBindings& bindings=ActiveBindings()) {
-    return TouchValue(in,bindings.earthshakerLeft)>.65f&&TouchValue(in,bindings.earthshakerRight)>.65f;
+    const auto grips=EarthshakerGripsHeld(in,bindings);
+    return grips.left&&grips.right;
 }
 inline std::string EarthshakerChordLabel(const ControlBindings& bindings=ActiveBindings()) {
     return std::string(TouchLabel(bindings.earthshakerLeft))+" + "+TouchLabel(bindings.earthshakerRight)+" together";

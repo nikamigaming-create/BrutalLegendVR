@@ -347,31 +347,18 @@ def main():
         "BLVR_XR_BRIDGE": "1",
         "BLVR_AUTOMATION": "1",
         "BLVR_FIRST_PERSON": "1",
-        "BLVR_ARM_RIG": "1",
-        "BLVR_NATIVE_BODY_HEAD": "0",
         "BLVR_KEEP_NATIVE_CAMERA": "1",
         # Keep the retail scene/culling origin stable while the view camera
         # follows the tracked head.  Without this the world camera itself is
         # rewritten to the HMD pose and the floor appears to swim during the
         # showcase.
         "BLVR_PRESERVE_SCENE_POSITION": "1",
-        "BLVR_ARM_WORLD_ATTACH": os.environ.get("BLVR_ARM_WORLD_ATTACH", "0"),
-        "BLVR_FORCE_TWO_SIDED": os.environ.get("BLVR_FORCE_TWO_SIDED", "1"),
         # Native first-person materials can carry the actor's transparency
         # flag.  The showcase must keep the surviving arm/weapon passes opaque.
-        "BLVR_FORCE_OPAQUE": os.environ.get("BLVR_FORCE_OPAQUE", "1"),
-        "BLVR_HIDE_NATIVE_HEAD": os.environ.get("BLVR_HIDE_NATIVE_HEAD", "1"),
-        "BLVR_HEAD_ONLY_ARMS": os.environ.get("BLVR_HEAD_ONLY_ARMS", "1"),
-        "BLVR_HEAD_ONLY_ARMS_MASK": os.environ.get("BLVR_HEAD_ONLY_ARMS_MASK", "0x01"),
         "BLVR_CAPTURE_ACTIVE_TARGET": os.environ.get("BLVR_CAPTURE_ACTIVE_TARGET", "0"),
         "BLVR_RECORD_DELAY_PRESENTS": os.environ.get("BLVR_RECORD_DELAY_PRESENTS", "60"),
         "BLVR_CAPTURE_BEFORE_PRESENT": "1",
         "BLVR_FIRST_PERSON_OVERLAY": "0",
-        "BLVR_BODY_WORLD_X_OFFSET": "",
-        "BLVR_BODY_WORLD_Y_OFFSET": "",
-        "BLVR_BODY_WORLD_Z_OFFSET": "",
-        "BLVR_BODY_OBJECT_ANCHOR": "0",
-        "BLVR_TRACE_CONSTANTS": "1",
         "BLVR_HEAD_PITCH_OFFSET": "0.0",
         "BLVR_HEAD_FORWARD": os.environ.get("BLVR_HEAD_FORWARD", "0.12"),
         "BLVR_HEAD_HEIGHT": os.environ.get("BLVR_HEAD_HEIGHT", "2.15"),

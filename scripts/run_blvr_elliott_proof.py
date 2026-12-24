@@ -236,8 +236,6 @@ def main():
         "BLVR_XR_BRIDGE": "1",
         "BLVR_AUTOMATION": os.environ.get("BLVR_AUTOMATION", "1"),
         "BLVR_FIRST_PERSON": "1",
-        "BLVR_ARM_RIG": "1",
-        "BLVR_NATIVE_BODY_HEAD": os.environ.get("BLVR_NATIVE_BODY_HEAD", "0"),
         # The default keeps the retail culling anchor, but both switches are
         # exposed so the same Elliott pass can prove the actual eye camera
         # without editing the DLL between runs.
@@ -245,31 +243,14 @@ def main():
         "BLVR_PRESERVE_SCENE_POSITION": os.environ.get("BLVR_PRESERVE_SCENE_POSITION", "1"),
         "BLVR_CONTEXT_EYE": os.environ.get("BLVR_CONTEXT_EYE", "0"),
         "BLVR_W2P_OVERRIDE": os.environ.get("BLVR_W2P_OVERRIDE", "0"),
-        "BLVR_ARM_WORLD_ATTACH": os.environ.get("BLVR_ARM_WORLD_ATTACH", "0"),
-        "BLVR_FORCE_TWO_SIDED": os.environ.get("BLVR_FORCE_TWO_SIDED", "1"),
-        "BLVR_FORCE_OPAQUE": os.environ.get("BLVR_FORCE_OPAQUE", "1"),
         "BLVR_CAPTURE_ACTIVE_TARGET": os.environ.get("BLVR_CAPTURE_ACTIVE_TARGET", "0"),
         "BLVR_CAPTURE_REUSE_LAST_GOOD": os.environ.get("BLVR_CAPTURE_REUSE_LAST_GOOD", "0"),
         # Bone-level collapse owns head/torso visibility for this pass; keep
         # the mixed skinned draw submissions alive so the arm surfaces can
         # actually render.
-        "BLVR_HIDE_NATIVE_HEAD": os.environ.get("BLVR_HIDE_NATIVE_HEAD", "0"),
         # Keep the native mixed skinned object, but collapse only its
         # head/torso bones so hands and attached equipment remain live.
-        "BLVR_HEAD_ONLY_ARMS": os.environ.get("BLVR_HEAD_ONLY_ARMS", "1"),
-        "BLVR_HEAD_ONLY_ARMS_MASK": os.environ.get("BLVR_HEAD_ONLY_ARMS_MASK", "0x01"),
         "BLVR_FIRST_PERSON_OVERLAY": "0",
-        "BLVR_WORLD_MATRIX_OVERRIDE": os.environ.get("BLVR_WORLD_MATRIX_OVERRIDE", "0"),
-        "BLVR_BODY_DRAW_SKIP_START": os.environ.get("BLVR_BODY_DRAW_SKIP_START", ""),
-        "BLVR_BODY_DRAW_SKIP_END": os.environ.get("BLVR_BODY_DRAW_SKIP_END", ""),
-        "BLVR_BODY_DRAW_SKIP_SWEEP": os.environ.get("BLVR_BODY_DRAW_SKIP_SWEEP", "0"),
-        "BLVR_BODY_WORLD_X_OFFSET": os.environ.get("BLVR_BODY_WORLD_X_OFFSET", ""),
-        "BLVR_BODY_WORLD_Y_OFFSET": os.environ.get("BLVR_BODY_WORLD_Y_OFFSET", ""),
-        "BLVR_BODY_WORLD_Z_OFFSET": os.environ.get("BLVR_BODY_WORLD_Z_OFFSET", ""),
-        "BLVR_BODY_OBJECT_ANCHOR": os.environ.get("BLVR_BODY_OBJECT_ANCHOR", "0"),
-        "BLVR_ARM_BODY_Y_OFFSET": os.environ.get("BLVR_ARM_BODY_Y_OFFSET", "0.0"),
-        "BLVR_ARM_BODY_X_OFFSET": os.environ.get("BLVR_ARM_BODY_X_OFFSET", "0.0"),
-        "BLVR_ARM_HEAD_X_OFFSET": os.environ.get("BLVR_ARM_HEAD_X_OFFSET", "0.0"),
         "BLVR_HEAD_PITCH_OFFSET": "0.0",
         "BLVR_HEAD_FORWARD": os.environ.get("BLVR_HEAD_FORWARD", "0.12"),
         "BLVR_HEAD_HEIGHT": os.environ.get("BLVR_HEAD_HEIGHT", "1.95"),

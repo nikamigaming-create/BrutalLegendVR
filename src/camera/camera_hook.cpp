@@ -232,7 +232,6 @@ static bool g_InCameraUpdate = false;
 static uint32_t g_CameraUpdateCount = 0;
 static float g_OriginalCameraEye[3] = {};
 static float g_OriginalCameraTarget[3] = {};
-static bool g_HasOriginalCameraPose = false;
 static float g_OriginalSceneWorld[16] = {};
 static float g_OriginalScenePosition[3] = {};
 static bool g_HasOriginalSceneWorld = false;
@@ -241,9 +240,6 @@ static uint32_t g_SetFromVectorsCount = 0;
 static uint32_t g_NativeHeadPoseCount = 0;
 static uint32_t g_EngineMatrixUploadCount = 0;
 static uint32_t g_EngineMatrixReplacementCount = 0;
-static bool g_NativeBodyHeadEnabled = false;
-static bool g_HasNativeBodyHead = false;
-static float g_NativeBodyHead[3] = {};
 static bool g_PreserveScenePositionConfigured = false;
 static bool g_PreserveScenePosition = false;
 static constexpr bool g_ContextEyeOverride = false;
@@ -730,11 +726,6 @@ static bool ComputeFirstPersonCamera(FirstPersonCameraState& outState) {
         anchorY = anchor.target[1] - 2.30f + g_HeadHeightOverride;
         anchorZ = anchor.target[2] + bodyFwdZ * g_HeadForwardOverride;
     }
-    if (g_NativeBodyHeadEnabled && g_HasNativeBodyHead) {
-        anchorX = g_NativeBodyHead[0];
-        anchorY = g_NativeBodyHead[1];
-        anchorZ = g_NativeBodyHead[2];
-    }
 
     // Positional tracking already contains the real neck/eye translation.
     // Adding a synthetic pitch-driven neck arc moved the world a second time.
@@ -970,7 +961,6 @@ static void __stdcall Hook_SetCameraTransform(
         g_OriginalCameraTarget[0] = targetX;
         g_OriginalCameraTarget[1] = targetY;
         g_OriginalCameraTarget[2] = targetZ;
-        g_HasOriginalCameraPose = true;
 
         // In flat-screen gameplay, the user's mouse and right thumbstick orbit the native chase camera.
         // The vector (target - eye) defines the forward look direction!
@@ -1925,11 +1915,6 @@ bool CameraHook_Init() {
         Log("CameraHook: Native head zoom=%.2f", g_HeadZoom);
     }
 
-    char nativeHeadEnv[16] = {0};
-    GetEnvironmentVariableA("BLVR_NATIVE_BODY_HEAD", nativeHeadEnv, sizeof(nativeHeadEnv));
-    g_NativeBodyHeadEnabled = nativeHeadEnv[0] == '1' || _stricmp(nativeHeadEnv, "true") == 0;
-    Log("CameraHook: Native body head anchor %s", g_NativeBodyHeadEnabled ? "enabled" : "disabled");
-
     RetailInputBridgeSetGameplayMapper(&MapVrGameplayInput);
     TerrainProjection_Init();
     CameraRelativeEffects_Init();
@@ -2216,32 +2201,6 @@ bool CameraHook_IsActive() {
     }
 }
 
-void CameraHook_SetNativeBodyHead(float x, float y, float z) {
-    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return;
-    g_NativeBodyHead[0] = x;
-    g_NativeBodyHead[1] = y;
-    g_NativeBodyHead[2] = z;
-    g_HasNativeBodyHead = true;
-}
-
-void CameraHook_SetNativeBodyHeadLocal(float x, float y, float z) {
-    if ((!g_HasEddieRoot && !g_HasEddieTransform) || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return;
-    const float rightX = -g_EddieFwdZ;
-    const float rightZ = g_EddieFwdX;
-    const float baseX = g_HasEddieRoot ? g_EddieRootX : g_EddieTargetX;
-    const float baseY = g_HasEddieRoot ? g_EddieRootY : (g_EddieTargetY - 2.30f);
-    const float baseZ = g_HasEddieRoot ? g_EddieRootZ : g_EddieTargetZ;
-    CameraHook_SetNativeBodyHead(
-        baseX + rightX * x + g_EddieFwdX * z,
-        baseY + y,
-        baseZ + rightZ * x + g_EddieFwdZ * z);
-}
-
-void CameraHook_SetNativeBodyHeadFromSceneOffset(float x, float y, float z) {
-    if (!g_HasEddieTransform || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return;
-    CameraHook_SetNativeBodyHead(g_FpEyeX + x, g_FpEyeY + y, g_FpEyeZ + z);
-}
-
 bool CameraHook_GetViewMatrix(float outMatrix[16]) {
     if (!outMatrix || !g_FirstPersonEnabled || !CameraHook_IsActive()) return false;
     FirstPersonCameraState fpState{};
@@ -2255,36 +2214,6 @@ bool CameraHook_GetWorldMatrix(float outMatrix[16]) {
     FirstPersonCameraState fpState{};
     if (!ComputeFirstPersonCamera(fpState)) return false;
     memcpy(outMatrix, fpState.viewToCamWorld, sizeof(fpState.viewToCamWorld));
-    return true;
-}
-
-bool CameraHook_GetViewCorrectionMatrix(float outMatrix[16]) {
-    if (!outMatrix || !g_HasOriginalCameraPose || !CameraHook_GetViewMatrix(outMatrix)) return false;
-    if (!g_HasOriginalSceneWorld) return false;
-
-    // The engine uploads camera-relative model matrices. Convert them from
-    // the original camera frame into the desired first-person frame:
-    // model * inverse(oldCameraWorld) * desiredView.
-    float oldWorld[16];
-    memcpy(oldWorld, g_OriginalSceneWorld, sizeof(oldWorld));
-    oldWorld[12] = g_OriginalScenePosition[0];
-    oldWorld[13] = g_OriginalScenePosition[1];
-    oldWorld[14] = g_OriginalScenePosition[2];
-    oldWorld[15] = 1.0f;
-
-    float oldView[16] = {
-        oldWorld[0], oldWorld[4], oldWorld[8], 0.0f,
-        oldWorld[1], oldWorld[5], oldWorld[9], 0.0f,
-        oldWorld[2], oldWorld[6], oldWorld[10], 0.0f,
-        0.0f, 0.0f, 0.0f, 1.0f
-    };
-    oldView[12] = -(oldWorld[12] * oldWorld[0] + oldWorld[13] * oldWorld[4] + oldWorld[14] * oldWorld[8]);
-    oldView[13] = -(oldWorld[12] * oldWorld[1] + oldWorld[13] * oldWorld[5] + oldWorld[14] * oldWorld[9]);
-    oldView[14] = -(oldWorld[12] * oldWorld[2] + oldWorld[13] * oldWorld[6] + oldWorld[14] * oldWorld[10]);
-
-    float desiredView[16];
-    if (!CameraHook_GetViewMatrix(desiredView)) return false;
-    MatrixMultiply(oldView, desiredView, outMatrix);
     return true;
 }
 

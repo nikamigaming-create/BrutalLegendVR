@@ -35,6 +35,8 @@ int main() {
     ControlBindings b{};std::string error;Check(LoadControlBindings(path,b,error),"load custom VR controls and command scope");
     Check(b.buildResearchAlternate==TI::Y,"load separately remapped build research alternate");
     Check(b.sayingsLeft==TI::X&&b.sayingsRight==TI::Y,"load sayings chord remaps");
+    TouchControls remapped{};remapped.x=true;remapped.lg=remapped.rg=1;
+    Check(EarthshakerGripsHeld(remapped,b).left&&!EarthshakerGripsHeld(remapped,b).right,"each Earthshaker grip follows its own remap");
     auto sayingsSignature=b;sayingsSignature.sayingsLeft=TI::A;
     Check(ControlsSignature(sayingsSignature)!=ControlsSignature(b),"sayings chord participates in live layout signature");
     for(bool driving:{false,true}) {

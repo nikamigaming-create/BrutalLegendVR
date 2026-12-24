@@ -2344,6 +2344,16 @@ private:
         resetReferenceSpacePresentation("runtime-change");
     }
 
+    std::string describeCard() const
+    {
+        const auto& at=cardQuadLatch_.pose().position;
+        std::ostringstream text;text<<std::fixed<<std::setprecision(2)
+            <<"XRHost: game stopped for a card; standing it ahead of the player at ("<<at.x<<','<<at.y<<','<<at.z<<")";
+        for(const auto& panel:nativeUi_.panels())
+            text<<" crop="<<panel.uv.x<<','<<panel.uv.y<<','<<panel.uv.z<<','<<panel.uv.w<<" size="<<panel.width<<'x'<<panel.height;
+        return text.str();
+    }
+
     bool renderFrame()
     {
         XrFrameWaitInfo waitInfo { XR_TYPE_FRAME_WAIT_INFO };
@@ -2473,10 +2483,10 @@ private:
             }
             const bool asking=nativeUiView_&&!loadingCover&&nativeUi_.asking();
             const bool wasAsking=cardQuadLatch_.active();
-            cardQuadLatch_.update(asking,referenceSpaceGeneration_,views,1.6f);
+            cardQuadLatch_.update(asking,referenceSpaceGeneration_,views,1.6f,blvr_xr_host::QuadStance::Upright);
             if(cardQuadLatch_.active()!=wasAsking) {
                 if(!wasAsking)for(auto& haptic:localHaptics_)haptic.trigger(.45f,GetTickCount64(),70);
-                logger_.write(wasAsking?"XRHost: game card answered":"XRHost: game stopped for a card; standing it ahead of the player");
+                logger_.write(wasAsking?std::string("XRHost: game card answered"):describeCard());
             }
             const bool quadPresentation = uiQuad || loadingCover;
             if(hadControlCard!=(controlCardView_!=nullptr)) gamePresentationCache_.invalidate();
@@ -3624,6 +3634,15 @@ int main(int argc, char** argv)
             if (!blvr_xr_host::EddieLobby::visualTest(eddieAssets(),eddieAssets().parent_path()/"eddie-rig-visual",failure))
                 throw std::runtime_error("Eddie visual test: "+failure);
             logger->write("Eddie visual test: rendered owned rig to artifacts/eddie-rig-visual (no OpenXR session)");
+            return 0;
+        }
+
+        if (hasArgument(argc,argv,"--guitar-carry-test"))
+        {
+            std::string failure;
+            if (!blvr_xr_host::EddieLobby::guitarCarryTest(eddieAssets(),failure))
+                throw std::runtime_error("Guitar carry test: "+failure);
+            logger->write("Guitar carry test: neck carried with the right hand open and closed (no OpenXR session)");
             return 0;
         }
 

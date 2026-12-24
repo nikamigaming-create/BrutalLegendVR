@@ -1,4 +1,5 @@
 #include "eddie_lobby.h"
+#include "guitar_neck.h"
 #include "physical_feedback.h"
 #include "axe_weight.h"
 #include "roadie_room.h"
@@ -272,7 +273,9 @@ struct EddieLobby::Impl {
     float chestYaw=0,guitarY=.28f;
     unsigned guitarFret=0,fingerNote=1;
     bool earthshakerDown=false;
-    ShoulderReach reach;
+    ChordGuard chordGuard;
+    NeckTake neckTake;
+    bool handAtNeck=false;
     OwnedWeapons owned;
     uint64_t sourceControlsSignature=0;
     XMFLOAT3 supportPoint{},lastAxeTip{},lastStrum{},lastPickingHand{};
@@ -730,24 +733,25 @@ struct EddieLobby::Impl {
         const XMMATRIX chestAnchor=chestRotation*move(headWorld.r[3]);
         XMMATRIX weapon=XMLoadFloat4x4(&guitarPlacement)*chestAnchor;
         XMStoreFloat4x4(&weapons[0],weapon);
-        supportHeld=false;
+        supportHeld=false;handAtNeck=false;
         if(!interactive||!tracked[0]){finishPlacement();guitarHeld=false;return;}
         const auto& left=input.controllers[0];
         const float grip=BLVR::TouchValue(BLVR::TouchFromPose(input),BLVR::ActiveBindings().supportLeft);
-        if(grip<(guitarHeld?.18f:.32f)){finishPlacement();guitarHeld=false;return;}
         const XMMATRIX controllerPalm=XMMatrixScaling(handScale,handScale,handScale)*palmOffset(0)*matrix(left.gripPose)*XMLoadFloat4x4(&nav);
+        const GuitarNeck neck=GuitarNeck::below(guitarHeadstockY);
+        XMFLOAT3 hand;XMStoreFloat3(&hand,XMVector3TransformCoord(controllerPalm.r[3],XMMatrixInverse(nullptr,weapon)));
+        const float fromNeck=neck.distance(hand.x,hand.y,hand.z);
+        handAtNeck=guitarMoving||fromNeck<GuitarNeck::Reach;
+        if(grip<(guitarHeld?.18f:.32f)){finishPlacement();guitarHeld=false;return;}
         if(guitarMoving&&grip<.65f)finishPlacement();
-        const float neckTop=(std::max)(.35f,(std::min)(guitarHeadstockY-.16f,.88f));
         if(guitarMoving) {
             const XMMATRIX candidate=XMLoadFloat4x4(&guitarCarry)*controllerPalm;
             XMFLOAT4X4 placement;XMStoreFloat4x4(&placement,candidate*XMMatrixInverse(nullptr,chestAnchor));
             if(validPlacement(placement)){guitarPlacement=placement;weapon=candidate;}
             else {finishPlacement();guitarHeld=false;return;}
         } else {
-            const XMVECTOR local=XMVector3TransformCoord(controllerPalm.r[3],XMMatrixInverse(nullptr,weapon));
-            guitarY=std::clamp(XMVectorGetY(local),.12f,neckTop);
-            const XMVECTOR gripCenter=XMVectorSet(.103506f,guitarY,.014298f,1);
-            if(length(local-gripCenter)>(guitarHeld?.30f:.22f)){guitarHeld=false;return;}
+            guitarY=neck.handHeight(hand.y);
+            if(fromNeck>(guitarHeld?GuitarNeck::SlipReach:GuitarNeck::Reach)){guitarHeld=false;return;}
             // Soft grip slides on the neck; a firm squeeze carries the whole
             // instrument with the controller. Release places it on the chest.
             if(grip>=.85f) {
@@ -773,7 +777,7 @@ struct EddieLobby::Impl {
             const std::array<float,5> strengths{index,middle,ring,.65f,1.f};
             fitGrip(0,posed,weapon*XMMatrixInverse(nullptr,body),true,&strengths);
             fingerNote=ring>.5f?3u:middle>.5f?2u:1u;
-            guitarFret=static_cast<unsigned>(std::clamp(std::lround((guitarY-.12f)/(neckTop-.12f)*12),0l,12l));
+            guitarFret=neck.fret(guitarY);
         }
         // The wrist solve can never take ownership of the floating instrument.
         XMStoreFloat4x4(&weapons[0],weapon);
@@ -844,8 +848,10 @@ struct EddieLobby::Impl {
         nativeSolo&=blvr_ui_bridge::SoloRadial|blvr_ui_bridge::SoloNotes|blvr_ui_bridge::BuildRadial;
         const bool pause=nativePause||BLVR::ScopedActionDown(touch,BLVR::UiStart,commandMode,bindings)||
             BLVR::ScopedActionDown(touch,BLVR::Journal,commandMode,bindings)||BLVR::RecenterHeld(touch,bindings)||touch.hostSayings;
-        const bool bothGrips=BLVR::EarthshakerHeld(touch,bindings);
-        const bool reaching=reach.update(shoulders,bothGrips);
+        const auto grips=BLVR::EarthshakerGripsHeld(touch,bindings);
+        const bool bothGrips=grips.left&&grips.right;
+        const bool takingNeck=neckTake.update(grips.left,grips.right,selected==2&&handAtNeck,dt);
+        const bool reaching=chordGuard.update(takingNeck||reachingOverShoulder(shoulders),bothGrips);
         const bool earthshaker=!opening&&!driving&&!commandMode&&!nativeSolo&&
             !pause&&!guitarHeld&&!reaching&&bothGrips;
         // BuildRadial also needs the guitar as its native UI carrier. Preserve
@@ -1333,7 +1339,7 @@ bool EddieLobby::confirming() const {return impl_->clock<impl_->pressUntil;}
 unsigned EddieLobby::selectedWeapon() const {return impl_->seat.active()?impl_->weaponBeforeFilm:impl_->selected;}
 unsigned EddieLobby::physicalAction() const {return impl_->clock<impl_->actionPulseUntil?impl_->pulseAction:0u;}
 bool EddieLobby::fretting() const {return impl_->guitarHeld;}
-bool EddieLobby::shoulderReach() const {return impl_->reach.blocking;}
+bool EddieLobby::shoulderReach() const {return impl_->chordGuard.blocking;}
 unsigned EddieLobby::fretNote() const {return impl_->fingerNote;}
 unsigned EddieLobby::shoulderCue(unsigned hand) const {return hand<2?impl_->shoulderCue[hand]:0;}
 float EddieLobby::strokeStrength() const {return impl_->strokeStrength;}
@@ -1405,7 +1411,7 @@ bool EddieLobby::initialize(ID3D11Device* device,ID3D11DeviceContext* context,co
             const XMMATRIX stockPalm=p.palm(hand);
             // Measured contact locations in the owned weapon's coordinates.
             // These socket calibrations are independent of an animation take.
-            const XMVECTOR gripCenter=hand==0?XMVectorSet(.103506f,.28f,.014298f,1):
+            const XMVECTOR gripCenter=hand==0?XMVectorSet(GuitarNeck::X,.28f,GuitarNeck::Z,1):
                 XMVectorSet(-.068336f,.201650f,-.035816f,1);
             // Weapon +Y is the haft/neck, +Z the blade/string face. Align the
             // handle with OpenXR grip -Z while retaining the measured contact
@@ -2153,6 +2159,116 @@ bool EddieLobby::visualTest(const std::filesystem::path& assets,const std::files
         UnmapViewOfFile(uiHistory);CloseHandle(uiMapping);
         failure.clear();return true;
     }catch(const std::exception& e){failure=e.what();return false;}
+}
+
+// Two tracked hands acting on the lobby at 60 frames a second, so a guitar test
+// can be written as the movement a player makes.
+struct EddieLobby::GuitarRehearsal {
+    static constexpr XMFLOAT3 LeftAtRest{-.42f,1.05f,-.15f},RightAtRest{.34f,1.12f,-.22f};
+    EddieLobby lobby;
+    blvr_xr_bridge::PoseBridge frame{};
+    blvr_xr_bridge::ControllerState& left=frame.controllers[0];
+    blvr_xr_bridge::ControllerState& right=frame.controllers[1];
+    bool earthshaker=false;
+
+    explicit GuitarRehearsal(const std::filesystem::path& assets) {
+        ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> context;D3D_FEATURE_LEVEL level{};
+        check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&device,&level,&context),"Guitar rehearsal device");
+        std::string failure;
+        if(!lobby.initialize(device.Get(),context.Get(),assets,failure))throw std::runtime_error(failure);
+        rig().showPending=rig().showSound=false;
+        rig().guitarPlacementFile.clear();
+        frame.flags=blvr_xr_bridge::PoseBridgeHmdValid;frame.producerEpoch=1;
+        frame.hmdPose.orientation[3]=1;frame.hmdPose.position[1]=1.7f;
+        // The left palm wraps the neck; the right holds the axe upright.
+        const XMMATRIX fretting(XMVectorSet(0,.9682458f,.25f,0),XMVectorSet(0,-.25f,.9682458f,0),XMVectorSet(1,0,0,0),XMVectorSet(0,0,0,1));
+        track(left,fretting,LeftAtRest);
+        track(right,XMMatrixRotationX(XM_PIDIV2),RightAtRest);
+    }
+    Impl& rig() {return *lobby.impl_;}
+    static void track(blvr_xr_bridge::ControllerState& hand,FXMMATRIX rotation,const XMFLOAT3& position) {
+        hand.activeFlags=blvr_xr_bridge::ControllerGripPose|blvr_xr_bridge::ControllerAimPose|blvr_xr_bridge::ControllerSqueeze;
+        XMStoreFloat4(reinterpret_cast<XMFLOAT4*>(hand.gripPose.orientation),XMQuaternionRotationMatrix(rotation));
+        XMStoreFloat3(reinterpret_cast<XMFLOAT3*>(hand.gripPose.position),XMLoadFloat3(&position));
+        hand.aimPose=hand.gripPose;
+    }
+    void wait(int frames) {
+        for(int i=0;i<frames;++i) {
+            ++frame.frameId;lobby.update(frame,1.f/60,false);
+            earthshaker=earthshaker||rig().action==3;
+        }
+    }
+    void glide(const XMFLOAT3& to,int frames) {
+        auto* at=reinterpret_cast<XMFLOAT3*>(left.gripPose.position);
+        const XMVECTOR from=XMLoadFloat3(at);
+        for(int i=1;i<=frames;++i) {
+            XMStoreFloat3(at,XMVectorLerp(from,XMLoadFloat3(&to),static_cast<float>(i)/frames));wait(1);
+        }
+    }
+    void squeeze(float to,int frames) {
+        const float from=left.squeeze;
+        for(int i=1;i<=frames;++i){left.squeeze=from+(to-from)*i/frames;wait(1);}
+    }
+    // Both hands at rest and open, the guitar back at its default place.
+    void start(unsigned weapon) {
+        auto& p=rig();
+        left.squeeze=right.squeeze=0;
+        p.selected=weapon;p.guitarPlacementLoaded=p.guitarMoving=p.guitarHeld=false;p.action=-1;
+        glide(LeftAtRest,20);
+        earthshaker=false;
+    }
+    XMMATRIX guitar() {return XMLoadFloat4x4(&rig().weapons[0])*XMMatrixInverse(nullptr,XMLoadFloat4x4(&rig().nav));}
+    XMFLOAT3 neck() {
+        XMFLOAT3 at;XMStoreFloat3(&at,XMVector3TransformCoord(XMVectorSet(GuitarNeck::X,.52f,GuitarNeck::Z,1),guitar()));
+        return at;
+    }
+    static XMFLOAT3 offset(const XMFLOAT3& from,float x,float y,float z) {return {from.x+x,from.y+y,from.z+z};}
+    void require(bool passed,const std::string& what) const {if(!passed)throw std::runtime_error(what);}
+
+    void carryByTheNeck(bool rightHandClosed,int squeezeFrames) {
+        const std::string which=std::string(rightHandClosed?"right hand closed":"right hand open")+", "+std::to_string(squeezeFrames)+"-frame squeeze";
+        start(2);
+        right.squeeze=rightHandClosed?1.f:0.f;wait(10);
+        const XMVECTOR resting=guitar().r[3];const XMFLOAT3 grip=neck();
+        glide(grip,1);wait(10);squeeze(1,squeezeFrames);
+        require(rig().guitarMoving,"the neck was not taken: "+which);
+        wait(5);glide(offset(grip,.03f,.14f,-.18f),30);
+        require(length(guitar().r[3]-resting)>.15f,"the guitar did not follow the hand: "+which);
+        squeeze(0,1);wait(10);
+        require(length(guitar().r[3]-resting)>.15f,"the guitar did not stay where it was put: "+which);
+        require(!earthshaker,"taking the neck fired an Earthshaker: "+which);
+    }
+    void drawOverTheShoulderAndLift(int squeezeFrames) {
+        const std::string which=", "+std::to_string(squeezeFrames)+"-frame squeeze";
+        start(1);
+        right.squeeze=1;wait(20);
+        glide({-.25f,1.54f,.06f},30);squeeze(1,squeezeFrames);wait(10);
+        glide({-.24f,1.36f,-.42f},25);
+        require(rig().selected==2,"the guitar was not drawn over the shoulder"+which);
+        wait(15);squeeze(0,squeezeFrames);wait(18);
+        const XMVECTOR resting=guitar().r[3];const XMFLOAT3 grip=neck();
+        glide(grip,27);wait(3);squeeze(1,squeezeFrames);wait(10);
+        require(rig().guitarMoving,"the drawn guitar's neck was not taken"+which);
+        glide(offset(grip,.05f,.16f,-.22f),48);
+        const float lifted=length(guitar().r[3]-resting);
+        require(lifted>.2f,"the drawn guitar was not lifted"+which);
+        blvr_xr_bridge::RigFrame shown{};
+        require(lobby.exportRig(shown),"the lifted guitar was not published"+which);
+        const XMVECTOR shownAt=XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(shown.weaponToHead[1])).r[3]
+            +XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(frame.hmdPose.position));
+        require(std::fabs(length(shownAt-resting)-lifted)<.03f,"the game was shown a different guitar"+which);
+        require(!earthshaker,"drawing the guitar fired an Earthshaker"+which);
+    }
+};
+
+bool EddieLobby::guitarCarryTest(const std::filesystem::path& assets,std::string& failure) {
+    try {
+        GuitarRehearsal rehearsal(assets);
+        for(const bool rightHandClosed:{false,true})
+            for(const int squeezeFrames:{1,3,8})rehearsal.carryByTheNeck(rightHandClosed,squeezeFrames);
+        for(const int squeezeFrames:{1,4})rehearsal.drawOverTheShoulderAndLift(squeezeFrames);
+        return true;
+    } catch(const std::exception& error) {failure=error.what();return false;}
 }
 
 bool EddieLobby::openingTest(const std::filesystem::path& assets,const std::filesystem::path& output,std::string& failure) {

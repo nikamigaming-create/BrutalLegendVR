@@ -1,4 +1,5 @@
 #include "../src/openxr_host/physical_feedback.h"
+#include "../src/openxr_host/guitar_neck.h"
 #include "../src/openxr_host/movie_seat.h"
 #include "../src/openxr_host/axe_weight.h"
 #include "../src/openxr_host/sayings_wheel.h"
@@ -108,9 +109,9 @@ int main() {
         }
         {
             // Right hand already gripping the axe; left takes the guitar.
-            ShoulderGrab grabs[2];ShoulderReach reach;
+            ShoulderGrab grabs[2];ChordGuard guard;
             const auto frame=[&](float z,float left,float right) {
-                const bool blocked=reach.update(grabs,left>.65f&&right>.65f);
+                const bool blocked=guard.update(reachingOverShoulder(grabs),left>.65f&&right>.65f);
                 const bool chord=!blocked&&left>.65f&&right>.65f;
                 grabs[0].update(-.23f,-.16f,z,left,true,!chord,0,1);
                 grabs[1].update(.3f,-.4f,-.5f,right,true,!chord,1,1);
@@ -125,6 +126,25 @@ int main() {
             check(!fired,"drawing with both hands closed fires an Earthshaker");
             frame(-.4f,0,1);
             check(frame(-.4f,1,1),"deliberate Earthshaker lost after a draw");
+        }
+        {
+            NeckTake take;ChordGuard guard;
+            const auto blocked=[&](bool left,bool right,bool atNeck) {
+                return guard.update(take.update(left,right,atNeck,1.f/90),left&&right);
+            };
+            for(int i=0;i<30;++i)blocked(false,true,true);
+            check(blocked(true,true,true),"taking the neck with the axe hand closed fires an Earthshaker");
+            check(blocked(true,true,false),"carrying the guitar away from the neck fires an Earthshaker");
+            check(!blocked(false,true,true),"letting go does not free the chord");
+            blocked(false,false,true);
+            for(int i=0;i<30;++i)check(!blocked(true,true,true),"squeezing both at the neck lost the Earthshaker");
+        }
+        {
+            const auto neck=GuitarNeck::below(1.f);
+            check(neck.distance(GuitarNeck::X,.5f,GuitarNeck::Z)<1e-6f,"a hand on the neck is not at the neck");
+            check(std::fabs(neck.distance(GuitarNeck::X,neck.highest+.1f,GuitarNeck::Z)-.1f)<1e-5f,"the neck does not end at the headstock");
+            check(neck.fret(GuitarNeck::Lowest)==0&&neck.fret(neck.highest)==12&&neck.fret(9.f)==12,"frets do not span the neck");
+            check(GuitarNeck::below(-1000.f).highest>GuitarNeck::Lowest,"a guitar without a headstock has no neck");
         }
         for(float rate:{45.f,72.f,90.f,120.f}) {
             // Handle and blade tip as points on one lever, eased like an arm.

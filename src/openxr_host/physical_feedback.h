@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <iterator>
 
 namespace blvr_xr_host {
 // Metres in a yaw-only head-relative frame: +X right, +Y up, +Z behind.
@@ -33,14 +34,29 @@ struct ShoulderGrab {
     }
 };
 
+inline bool reachingOverShoulder(const ShoulderGrab (&grabs)[2]) {
+    return std::any_of(std::begin(grabs),std::end(grabs),
+        [](const ShoulderGrab& grab) {return grab.inside||grab.armed;});
+}
+
+// Closing the left hand on the guitar's neck while the right was already closed
+// is taking the guitar. Closing both together there is still the chord.
+struct NeckTake {
+    static constexpr float Lead=.15f;
+    float leftHeld=0,rightHeld=0;
+    bool update(bool leftGrip,bool rightGrip,bool atNeck,float dt) {
+        leftHeld=leftGrip?leftHeld+dt:0;
+        rightHeld=rightGrip?rightHeld+dt:0;
+        return atNeck&&leftGrip&&rightGrip&&rightHeld-leftHeld>Lead;
+    }
+};
+
 // Both grips are the Earthshaker chord, yet a player gripping the axe squeezes
-// the other hand to take the guitar off their shoulder. Reaching wins, and the
-// chord stays quiet afterwards until one of the grips has been let go.
-struct ShoulderReach {
+// the other hand to take the guitar. Reaching for it wins, and the chord stays
+// quiet afterwards until one of the grips has been let go.
+struct ChordGuard {
     bool blocking=false;
-    bool update(const ShoulderGrab (&grabs)[2],bool bothGrips) {
-        bool reaching=false;
-        for(const auto& grab:grabs)reaching=reaching||grab.inside||grab.armed;
+    bool update(bool reaching,bool bothGrips) {
         blocking=reaching||(blocking&&bothGrips);
         return blocking;
     }

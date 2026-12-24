@@ -120,11 +120,6 @@ def main():
         game_env["BLVR_AUTOMATION"] = "1"
         game_env["BLVR_SIM_DATA_DIR"] = SIM_DATA
         game_env["BLVR_FIRST_PERSON"] = os.environ.get("BLVR_FIRST_PERSON", "1")
-        game_env.setdefault("BLVR_ARM_RIG", "1")
-        game_env.setdefault("BLVR_NATIVE_BODY_HEAD", "0")
-        game_env["BLVR_ARM_WORLD_ATTACH"] = "0"
-        game_env["BLVR_FORCE_TWO_SIDED"] = os.environ.get("BLVR_FORCE_TWO_SIDED", "1")
-        game_env["BLVR_BODY_OBJECT_ANCHOR"] = "0"
         game_env["BLVR_HEAD_PITCH_OFFSET"] = os.environ.get("BLVR_HEAD_PITCH_OFFSET", "0.0")
         game_env["BLVR_HEAD_FORWARD"] = os.environ.get("BLVR_HEAD_FORWARD", "0.12")
         game_env["BLVR_HEAD_HEIGHT"] = os.environ.get("BLVR_HEAD_HEIGHT", "2.15")

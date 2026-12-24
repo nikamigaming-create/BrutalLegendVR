@@ -54,10 +54,12 @@ public:
                 const XrView&, ID3D11ShaderResourceView* menu);
     static bool visualTest(const std::filesystem::path& assets,
                            const std::filesystem::path& output, std::string& failure);
+    static bool guitarCarryTest(const std::filesystem::path& assets,std::string& failure);
     static bool openingTest(const std::filesystem::path& assets,
                             const std::filesystem::path& output, std::string& failure);
 private:
     struct Impl;
+    struct GuitarRehearsal;
     std::unique_ptr<Impl> impl_;
 };
 }

@@ -9,8 +9,15 @@
 
 namespace blvr_xr_host
 {
+// FacingHead lies square to the gaze. Upright keeps only the heading, so a
+// glance at the floor does not lay the quad down.
+enum class QuadStance { FacingHead, Upright };
+
 namespace menu_quad_detail
 {
+// An upright quad is read from slightly above.
+constexpr float UprightDrop = 0.06f;
+
 inline bool finite(float value)
 {
     return std::isfinite(value);
@@ -65,9 +72,20 @@ inline XrVector3f rotate(
     };
 }
 
+inline float heading(const XrQuaternionf& orientation)
+{
+    const XrVector3f forward = rotate(orientation, { 0.0f, 0.0f, -1.0f });
+    const XrVector3f up = rotate(orientation, { 0.0f, 1.0f, 0.0f });
+    if (std::hypot(forward.x, forward.z) > 0.2f)
+        return std::atan2(-forward.x, -forward.z);
+    // Looking straight down or up, the top of the head still gives the heading.
+    return forward.y > 0.0f ? std::atan2(up.x, up.z) : std::atan2(-up.x, -up.z);
+}
+
 inline bool buildPose(
     const std::array<XrView, 2u>& views,
     float distance,
+    QuadStance stance,
     XrPosef& output)
 {
     if (!finite(distance) || distance <= 0.0f)
@@ -75,7 +93,7 @@ inline bool buildPose(
     XrQuaternionf orientation = views[0].pose.orientation;
     if (!normalize(orientation))
         return false;
-    const XrVector3f midpoint {
+    XrVector3f midpoint {
         0.5f * (
             views[0].pose.position.x
             + views[1].pose.position.x),
@@ -91,6 +109,12 @@ inline bool buildPose(
         || !finite(midpoint.z))
     {
         return false;
+    }
+    if (stance == QuadStance::Upright)
+    {
+        const float yaw = heading(orientation);
+        orientation = { 0.0f, std::sin(yaw * 0.5f), 0.0f, std::cos(yaw * 0.5f) };
+        midpoint.y -= UprightDrop;
     }
     const XrVector3f forward =
         rotate(orientation, { 0.0f, 0.0f, -1.0f });
@@ -114,7 +138,8 @@ public:
         bool visible,
         uint32_t referenceSpaceGeneration,
         const std::array<XrView, 2u>& views,
-        float distance)
+        float distance,
+        QuadStance stance = QuadStance::FacingHead)
     {
         if (!visible)
         {
@@ -126,7 +151,7 @@ public:
         if (active_ && generation_ == referenceSpaceGeneration)
             return true;
         XrPosef candidate {};
-        if (!menu_quad_detail::buildPose(views, distance, candidate))
+        if (!menu_quad_detail::buildPose(views, distance, stance, candidate))
             return false;
         pose_ = candidate;
         generation_ = referenceSpaceGeneration;
@@ -208,6 +233,24 @@ inline bool StationaryMenuQuadPoseSelfTest(std::string& failure)
     if (latch.active())
     {
         failure = "stationary menu quad reset remained active";
+        return false;
+    }
+    // A card opened while the player looks 60 degrees down and to the left
+    // still stands level, straight ahead of where the body is turned.
+    const float half = 0.5f * 1.04719755f, turn = 0.5f * 0.6f;
+    views[0].pose.position = { -0.032f, 1.6f, 0.0f };
+    views[1].pose.position = { 0.032f, 1.6f, 0.0f };
+    views[0].pose.orientation = {
+        -std::cos(turn) * std::sin(half), std::sin(turn) * std::cos(half),
+        std::sin(turn) * std::sin(half), std::cos(turn) * std::cos(half) };
+    if (!latch.update(true, 2u, views, 1.6f, QuadStance::Upright)
+        || std::fabs(latch.pose().orientation.x) > 1.0e-4f
+        || std::fabs(latch.pose().orientation.z) > 1.0e-4f
+        || std::fabs(latch.pose().position.y - 1.54f) > 1.0e-3f
+        || std::fabs(latch.pose().position.x + 1.6f * std::sin(0.6f)) > 1.0e-3f
+        || std::fabs(latch.pose().position.z + 1.6f * std::cos(0.6f)) > 1.0e-3f)
+    {
+        failure = "a card opened with a bowed head is not upright ahead";
         return false;
     }
     failure.clear();
