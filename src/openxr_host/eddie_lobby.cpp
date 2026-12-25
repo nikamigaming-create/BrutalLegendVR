@@ -1,5 +1,6 @@
 #include "eddie_lobby.h"
 #include "guitar_neck.h"
+#include "hand_articulation.h"
 #include "physical_feedback.h"
 #include "axe_weight.h"
 #include "roadie_room.h"
@@ -7,6 +8,7 @@
 #include "movie_seat.h"
 #include "stage_guardian.h"
 #include "../bridge/eddie_dimensions.h"
+#include "../bridge/arm_posture.h"
 #include "../bridge/native_hand_bridge.h"
 #include "../bridge/blvr_ui_bridge.h"
 #include "../input/pose_controls.h"
@@ -241,7 +243,10 @@ ComPtr<ID3D11ShaderResourceView> roomArtwork(ID3D11Device* device,ID3D11DeviceCo
 struct EddieLobby::Impl {
     struct Bone { std::string name; int parent; XMFLOAT4X4 reference, inverse; };
     struct Mesh { unsigned group,count; XMFLOAT4 color; ComPtr<ID3D11Buffer> vb,ib; ComPtr<ID3D11ShaderResourceView> texture; };
-    std::array<std::array<XMFLOAT4X4,MaxBones>,2> gripLocal{};
+    HandArticulation hands;
+    int fingerBone[2][HandArticulation::Fingers][HandArticulation::Joints]{};
+    // In the car the left hand takes the wheel and the right the shifter.
+    HandArticulation::Wrap onHaft[2]{},inCar[2]{},onNeck{};
     XMFLOAT4X4 gripWeapon[2]{};
     ID3D11Device* device=nullptr; ID3D11DeviceContext* context=nullptr;
     ComPtr<ID3D11VertexShader> vs; ComPtr<ID3D11PixelShader> ps; ComPtr<ID3D11InputLayout> layout;
@@ -481,109 +486,52 @@ struct EddieLobby::Impl {
         // left palm and inward to the right. It is NOT an aim-forward pose.
         // Anatomical +Y is the back, -Z the extended fingers, and left +X /
         // right -X the thumb side. This calibration never changes on equip.
-        return XMMATRIX(XMVectorSet(0,0,hand==0?-1.f:1.f,0),
+        // The tube crosses the palm at the slant every handle is held at.
+        return XMMatrixRotationY(-HandArticulation::side(hand)*HandArticulation::Slant)*
+            XMMATRIX(XMVectorSet(0,0,hand==0?-1.f:1.f,0),
             XMVectorSet(hand==0?-1.f:1.f,0,0,0),
             XMVectorSet(0,1,0,0),XMVectorSet(0,0,0,1));
     }
-    XMVECTOR thumbHingeAxis(int hand,int parent,const std::array<XMFLOAT4X4,MaxBones>& model) const {
-        const std::string prefix=hand==0?"Lf_":"Rt_";
-        const XMVECTOR base=point(model[bone((prefix+"Thumb1").c_str())]);
-        const XMVECTOR tip=point(model[bone((prefix+"Thumb3").c_str())]);
-        const XMVECTOR palmCenter=(point(model[bone((prefix+"Wrist").c_str())])+
-            point(model[bone((prefix+"Middle1").c_str())]))*.5f;
-        // Both thumb knuckles bend in the same anatomical plane. Express its
-        // normal in each parent so opposition at the base carries that plane.
-        XMVECTOR axis=XMVector3Cross(tip-base,palmCenter-base);
-        if(length(axis)<.00001f)axis=palm(hand).r[1];
-        return XMVector3Normalize(XMVector3TransformNormal(axis,
-            XMMatrixInverse(nullptr,XMLoadFloat4x4(&model[parent]))));
+    void bindHand(int hand) {
+        HandArticulation::Skeleton skeleton;
+        for(int f=0;f<HandArticulation::Fingers;++f)for(int j=0;j<HandArticulation::Joints;++j) {
+            const int joint=bone(((hand==0?"Lf_":"Rt_")+std::string(HandArticulation::FingerNames[f])+std::to_string(j+1)).c_str());
+            fingerBone[hand][f][j]=joint;
+            skeleton[f][j]={XMLoadFloat4x4(&bones[joint].reference),XMLoadFloat4x4(&bones[bones[joint].parent].reference)};
+        }
+        hands.bind(hand,palm(hand),skeleton);
+        onHaft[hand]=hands.wrap(hand,HandArticulation::AxeHaft);
+        inCar[hand]=hands.wrap(hand,hand==0?HandArticulation::WheelRim:HandArticulation::ShifterKnob);
+        if(hand==0)onNeck=hands.wrap(hand,HandArticulation::GuitarNeck);
     }
-    void fitGrip(int hand,std::array<XMFLOAT4X4,MaxBones>& model,XMMATRIX weapon,bool guitar,
-                 const std::array<float,5>* strengths=nullptr) const {
-        const char* fingers[]{"Index","Middle","Ring","Pinky","Thumb"};
-        const XMMATRIX inverseWeapon=XMMatrixInverse(nullptr,weapon);
-        for(int finger=0;finger<5;++finger) {
-            int chain[3];
-            for(int segment=0;segment<3;++segment) chain[segment]=bone(((hand==0?std::string("Lf_"):std::string("Rt_"))+fingers[finger]+std::to_string(segment+1)).c_str());
-            // Contact is an absolute finger pose beneath the solved wrist.
-            // Fitting over arm()'s already curled grip stacks joint bends on
-            // the guitar and makes the thumb collapse as the hand attaches.
-            for(size_t i=0;i<bones.size();++i)if(descendant(static_cast<int>(i),chain[0])) {
-                const int parent=bones[i].parent;
-                XMStoreFloat4x4(&model[i],XMLoadFloat4x4(&bones[i].reference)*
-                    XMLoadFloat4x4(&bones[parent].inverse)*XMLoadFloat4x4(&model[parent]));
+    // A hand holding something keeps all of it around that thing. An empty one
+    // follows the fingers the controller can feel.
+    void closeHand(int hand,const blvr_xr_bridge::ControllerState& controller,const HandArticulation::Wrap* held) {
+        using namespace blvr_xr_bridge;
+        std::array<float,HandArticulation::Fingers> amount;
+        amount.fill(std::clamp(controller.squeeze,0.f,1.f));
+        if(!held&&hand==1&&selected==1)held=&onHaft[hand];
+        else if(!held&&driving)held=&inCar[hand];
+        else if(!held) {
+            // The hand that strums keeps its fingers gathered on the pick.
+            if(hand==1&&selected==2)for(float& finger:amount)finger=(std::max)(finger,.55f);
+            else if(controller.activeFlags&ControllerTrigger)amount[HandArticulation::Index]=std::clamp(controller.trigger,0.f,1.f);
+            if(controller.activeFlags&(ControllerPrimaryTouch|ControllerSecondaryTouch|ControllerThumbstickTouch)) {
+                const bool resting=controller.buttons&(ControllerPrimaryTouched|ControllerSecondaryTouched|
+                    ControllerThumbstickTouched|ControllerThumbrestTouched);
+                float& thumb=amount[HandArticulation::Thumb];thumb=(std::max)(thumb,resting?.85f:.1f);
             }
-            XMMATRIX jointLocal[3];
-            for(int segment=0;segment<3;++segment)jointLocal[segment]=XMLoadFloat4x4(&model[chain[segment]])*
-                XMMatrixInverse(nullptr,XMLoadFloat4x4(&model[bones[chain[segment]].parent]));
-            XMVECTOR hinge[3];float flexion[3]{};
-            if(finger==4)for(int segment=1;segment<3;++segment)
-                hinge[segment]=thumbHingeAxis(hand,bones[chain[segment]].parent,model);
-            // The distal bone is the final knuckle, not the fingertip. Use a
-            // virtual pad beyond it so contact does not bury the whole finger.
-            const XMVECTOR referenceTip=position(chain[2])+(position(chain[2])-position(chain[1]))*.72f;
-            const XMVECTOR tipLocal=XMVector3TransformCoord(referenceTip,XMLoadFloat4x4(&bones[chain[2]].inverse));
-            XMVECTOR original=XMVector3TransformCoord(tipLocal,XMLoadFloat4x4(&model[chain[2]])*inverseWeapon);
-            XMVECTOR contact=original;
-            if(guitar) {
-                // Actual imported fretboard +Z surface and rear neck -Z.
-                contact=XMVectorSet(finger==4?.012f:.015f+static_cast<float>(finger)*.006f,
-                    XMVectorGetY(original),finger==4?-.040f:.055f+(strengths?(1-(*strengths)[finger])*.055f:0),1);
-            } else {
-                XMVECTOR radial=XMVectorSet(XMVectorGetX(original),0,XMVectorGetZ(original),0);
-                radial=XMVector3Normalize(radial)*.072f;
-                contact=XMVectorSet(XMVectorGetX(radial),XMVectorGetY(original),XMVectorGetZ(radial),1);
-            }
-            const XMVECTOR target=XMVector3TransformCoord(contact,weapon);
-            for(int iteration=0;iteration<10;++iteration) for(int segment=2;segment>=0;--segment) {
-                const XMVECTOR tip=XMVector3TransformCoord(tipLocal,XMLoadFloat4x4(&model[chain[2]]));
-                const XMVECTOR pivot=point(model[chain[segment]]);
-                if(length(tip-target)<.001f||length(target-pivot)<.001f) continue;
-                XMVECTOR q;
-                if(finger==4&&segment>0) {
-                    const XMVECTOR axis=XMVector3Normalize(XMVector3TransformNormal(hinge[segment],
-                        XMLoadFloat4x4(&model[bones[chain[segment]].parent])));
-                    const XMVECTOR from=tip-pivot-axis*XMVector3Dot(tip-pivot,axis);
-                    const XMVECTOR to=target-pivot-axis*XMVector3Dot(target-pivot,axis);
-                    if(length(from)<.00001f||length(to)<.00001f)continue;
-                    const float angle=std::atan2(XMVectorGetX(XMVector3Dot(axis,XMVector3Cross(from,to))),
-                        XMVectorGetX(XMVector3Dot(from,to)));
-                    const float next=std::clamp(flexion[segment]+std::clamp(angle,-.22f,.22f),0.f,segment==1?.65f:.50f);
-                    q=XMQuaternionRotationAxis(axis,next-flexion[segment]);flexion[segment]=next;
-                } else {
-                    q=XMQuaternionRotationMatrix(aim(tip-pivot,target-pivot));
-                    const float angle=2*std::acos(std::clamp(std::fabs(XMVectorGetW(q)),0.f,1.f));
-                    q=XMQuaternionSlerp(XMQuaternionIdentity(),q,(std::min)(1.f,.22f/(std::max)(angle,.001f)));
-                }
-                const XMMATRIX delta=move(-pivot)*XMMatrixRotationQuaternion(q)*move(pivot);
-                for(size_t i=0;i<bones.size();++i) if(descendant(static_cast<int>(i),chain[segment]))
-                    XMStoreFloat4x4(&model[i],XMLoadFloat4x4(&model[i])*delta);
-                // Bound total local joint rotation, not only each CCD step.
-                // Ten individually small steps could fold the thumb through
-                // the palm. Keep its authored segment lengths and scale.
-                const XMMATRIX parent=XMLoadFloat4x4(&model[bones[chain[segment]].parent]);
-                const XMMATRIX current=XMLoadFloat4x4(&model[chain[segment]]);
-                const XMMATRIX local=current*XMMatrixInverse(nullptr,parent);
-                XMVECTOR jointScale,jointRotation,translation,oldScale,oldRotation,oldTranslation;
-                if(XMMatrixDecompose(&jointScale,&jointRotation,&translation,local)&&
-                   XMMatrixDecompose(&oldScale,&oldRotation,&oldTranslation,jointLocal[segment])) {
-                    const float dot=std::clamp(std::fabs(XMVectorGetX(XMVector4Dot(jointRotation,oldRotation))),0.f,1.f);
-                    const float total=2*std::acos(dot);
-                    const float thumbLimits[]{.70f,.65f,.50f};
-                    const float fingerLimits[]{1.65f,1.75f,1.35f};
-                    const float limit=finger==4?thumbLimits[segment]:fingerLimits[segment];
-                    jointRotation=XMQuaternionSlerp(oldRotation,jointRotation,(std::min)(1.f,limit/(std::max)(total,.001f)));
-                    const XMMATRIX limited=XMMatrixScalingFromVector(oldScale)*XMMatrixRotationQuaternion(jointRotation)*
-                        XMMatrixTranslationFromVector(oldTranslation)*parent;
-                    const XMMATRIX correction=XMMatrixInverse(nullptr,current)*limited;
-                    for(size_t i=0;i<bones.size();++i)if(descendant(static_cast<int>(i),chain[segment]))
-                        XMStoreFloat4x4(&model[i],XMLoadFloat4x4(&model[i])*correction);
-                }
-            }
+        }
+        poseFingers(hand,amount,held);
+    }
+    void poseFingers(int hand,const std::array<float,HandArticulation::Fingers>& amount,const HandArticulation::Wrap* held) {
+        for(int f=0;f<HandArticulation::Fingers;++f)for(int j=0;j<HandArticulation::Joints;++j) {
+            const int joint=fingerBone[hand][f][j];
+            XMStoreFloat4x4(&posed[joint],hands.joint(hand,f,j,amount[f],held)*XMLoadFloat4x4(&posed[bones[joint].parent]));
         }
     }
     void arm(int hand,const blvr_xr_bridge::ControllerState& controller, XMMATRIX rootWorld,
-             const XMFLOAT4X4* constrainedPalm=nullptr) {
+             const XMFLOAT4X4* constrainedPalm=nullptr,const HandArticulation::Wrap* held=nullptr) {
         const auto sourcePose=posed;
         const int shoulder=bone(hand==0?"Lf_Shoulder":"Rt_Shoulder");
         const int elbow=bone(hand==0?"Lf_Elbow":"Rt_Elbow");
@@ -598,10 +546,10 @@ struct EddieLobby::Impl {
         // A controller at the shoulder, or along the elbow pole, must not
         // normalize a zero vector and send NaNs through the entire skin.
         XMVECTOR direction=XMVector3Normalize(length(target-s)>.0001f?target-s:w-s);
-        const float d=std::clamp(length(target-s),std::fabs(upperLength-lowerLength)+.001f,upperLength+lowerLength-.002f);
+        const float d=std::clamp(length(target-s),std::fabs(upperLength-lowerLength)+.001f,blvr_rig::ArmReach(upperLength,lowerLength));
         const XMVECTOR clamped=s+direction*d;
         wristDelta=wristDelta*move(clamped-target); target=clamped;
-        const XMVECTOR pole=XMVectorSet(hand==0?.65f:-.65f,-.5f,-.25f,0);
+        const XMVECTOR pole=blvr_rig::ElbowPole(hand,targetPalm.r[2]);
         XMVECTOR bend=pole-direction*XMVector3Dot(pole,direction);
         if(length(bend)<.001f) {
             const XMVECTOR fallback=std::fabs(XMVectorGetY(direction))<.9f?XMVectorSet(0,-1,0,0):XMVectorSet(0,0,1,0);
@@ -610,8 +558,11 @@ struct EddieLobby::Impl {
         bend=XMVector3Normalize(bend);
         const float along=(upperLength*upperLength-lowerLength*lowerLength+d*d)/(2*d);
         const XMVECTOR joint=s+direction*along+bend*std::sqrt((std::max)(0.f,upperLength*upperLength-along*along));
-        const XMMATRIX upper=move(-s)*aim(e-s,joint-s)*move(s);
-        const XMMATRIX lower=move(-e)*aim(w-e,target-joint)*move(joint);
+        const XMVECTOR modelledHinge=XMVector3Cross(position(elbow)-position(shoulder),position(wrist)-position(elbow));
+        const auto hinge=[&](int b){return XMVector3TransformNormal(modelledHinge,XMLoadFloat4x4(&bones[b].inverse)*XMLoadFloat4x4(&sourcePose[b]));};
+        const XMVECTOR bentHinge=XMVector3Cross(bend,direction);
+        const XMMATRIX upper=move(-s)*blvr_rig::TurnOnHinge(e-s,hinge(shoulder),joint-s,bentHinge)*move(s);
+        const XMMATRIX lower=move(-e)*blvr_rig::TurnOnHinge(w-e,hinge(elbow),target-joint,bentHinge)*move(joint);
         for(size_t i=0;i<bones.size();++i) {
             XMMATRIX delta=XMMatrixIdentity();
             if(descendant(static_cast<int>(i),wrist)) delta=wristDelta;
@@ -637,25 +588,26 @@ struct EddieLobby::Impl {
         const XMVECTOR blended=XMVector3TransformCoord(point(sourcePose[forearm]),forearmDelta);
         forearmDelta=forearmDelta*move(middle-blended);
         XMStoreFloat4x4(&posed[forearm],XMLoadFloat4x4(&sourcePose[forearm])*forearmDelta);
-        // Interpolate the source hierarchy toward the bounded contact grip.
-        for(size_t i=0;i<bones.size();++i) {
-            const auto& b=bones[i];
-            if(static_cast<int>(i)==wrist || !descendant(static_cast<int>(i),wrist)) continue;
-            float curl=std::clamp(controller.squeeze,0.f,1.f);
-            if(b.name.find("Index")!=std::string::npos&&(controller.activeFlags&blvr_xr_bridge::ControllerTrigger)&&!(hand==1&&selected==1))
-                curl=std::clamp(controller.trigger,0.f,1.f);
-            if(b.name.find("Thumb")!=std::string::npos&&(controller.activeFlags&
-                (blvr_xr_bridge::ControllerPrimaryTouch|blvr_xr_bridge::ControllerSecondaryTouch|blvr_xr_bridge::ControllerThumbstickTouch)))
-                curl=(std::max)(curl,(controller.buttons&(blvr_xr_bridge::ControllerPrimaryTouched|blvr_xr_bridge::ControllerSecondaryTouched|
-                    blvr_xr_bridge::ControllerThumbstickTouched|blvr_xr_bridge::ControllerThumbrestTouched))?.85f:.1f);
-            const XMMATRIX local=XMLoadFloat4x4(&b.reference)*XMLoadFloat4x4(&bones[b.parent].inverse);
-            XMMATRIX result=blendMatrices(local,XMLoadFloat4x4(&gripLocal[hand][i]),curl)*XMLoadFloat4x4(&posed[b.parent]);
-            XMStoreFloat4x4(&posed[i],result);
-        }
+        // Everything below the wrist rides with it; then the fingers close.
+        for(size_t i=0;i<bones.size();++i)
+            if(static_cast<int>(i)!=wrist&&descendant(static_cast<int>(i),wrist)) {
+                const auto& b=bones[i];
+                XMStoreFloat4x4(&posed[i],XMLoadFloat4x4(&b.reference)*XMLoadFloat4x4(&bones[b.parent].inverse)*XMLoadFloat4x4(&posed[b.parent]));
+            }
+        closeHand(hand,controller,held);
         // The named palm transform owns both the skin and the weapon socket.
         // Thus reach clamping cannot separate a weapon from its hand.
         XMMATRIX socket=XMLoadFloat4x4(&gripWeapon[hand])*XMLoadFloat4x4(&posed[wrist])*rootWorld;
         XMStoreFloat4x4(&weapons[hand],socket);
+    }
+    // The strumming fingertip as the player holds it, even past the reach of
+    // Eddie's arm, so a stroke always counts.
+    XMVECTOR pickAt(const blvr_xr_bridge::Pose& grip) const {
+        const int wrist=bone("Rt_Wrist"),index=bone("Rt_Index3"),previous=bone("Rt_Index2");
+        const XMVECTOR modelledTip=position(index)+(position(index)-position(previous))*.72f;
+        const XMMATRIX handPalm=palm(1)*XMLoadFloat4x4(&bones[wrist].inverse)*XMLoadFloat4x4(&posed[wrist]);
+        const XMMATRIX tipToPalm=XMLoadFloat4x4(&bones[index].inverse)*XMLoadFloat4x4(&posed[index])*XMMatrixInverse(nullptr,handPalm);
+        return XMVector3TransformCoord(modelledTip,tipToPalm*XMMatrixScaling(handScale,handScale,handScale)*palmOffset(1)*matrix(grip));
     }
     void twoHand(const blvr_xr_bridge::PoseBridge& input,XMMATRIX body,bool authored=false) {
         if(!selected||!tracked[0]||!tracked[1]) {supportHeld=false;return;}
@@ -694,9 +646,11 @@ struct EddieLobby::Impl {
         const XMMATRIX attached=XMLoadFloat4x4(&weapons[primary]);
         XMMATRIX secondPalm=XMMatrixScaling(handScale,handScale,handScale)*palmOffset(secondary)
             *matrix(input.controllers[secondary].gripPose)*XMLoadFloat4x4(&nav);
-        secondPalm.r[3]=XMVectorSetW(XMVector3TransformCoord(XMLoadFloat3(&supportPoint),attached),1);
+        if(selected==1)secondPalm=palmOnHaft(secondary,secondPalm,attached,supportPoint.y);
+        else secondPalm.r[3]=XMVectorSetW(XMVector3TransformCoord(XMLoadFloat3(&supportPoint),attached),1);
         XMFLOAT4X4 second;XMStoreFloat4x4(&second,secondPalm);
-        auto other=input.controllers[secondary];other.squeeze=1;arm(secondary,other,body,&second);
+        auto other=input.controllers[secondary];other.squeeze=1;
+        arm(secondary,other,body,&second,selected==1?&onHaft[secondary]:nullptr);
         // Reject unreachable secondary grips instead of leaving a floating hand.
         const int secondWrist=bone(secondary==0?"Lf_Wrist":"Rt_Wrist");
         const XMMATRIX actual=palm(secondary)*XMLoadFloat4x4(&bones[secondWrist].inverse)*XMLoadFloat4x4(&posed[secondWrist])*body;
@@ -706,7 +660,30 @@ struct EddieLobby::Impl {
             supportHeld=false;posed=unconstrainedPose;
             std::memcpy(weapons,unconstrainedWeapons,sizeof(weapons));return;
         }
-        if(supportHeld&&selected==1)fitGrip(secondary,posed,attached*XMMatrixInverse(nullptr,body),false);
+    }
+    // Where a hand sits when it closes on the haft this far along: rolled
+    // around it, and thumb up or down, whichever is nearest the player's own.
+    XMMATRIX palmOnHaft(int hand,XMMATRIX own,XMMATRIX weapon,float along) const {
+        XMMATRIX nearest=own;float best=-4;
+        for(float thumb:{1.f,-1.f}) {
+            const XMMATRIX inPalm=XMMatrixRotationX(thumb>0?0:XM_PI)*
+                HandArticulation::inPalm(hand,HandArticulation::AxeHaft,XMVectorZero());
+            const XMMATRIX seated=XMMatrixInverse(nullptr,inPalm);
+            // The roll that best lines the hand's axes up with the player's.
+            const XMMATRIX wanted=own*XMMatrixInverse(nullptr,weapon);
+            float same=0,turned=0,fixed=0;
+            for(int k=0;k<3;++k) {
+                const XMVECTOR a=seated.r[k],b=XMVector3Normalize(wanted.r[k]);
+                same+=XMVectorGetX(a)*XMVectorGetX(b)+XMVectorGetZ(a)*XMVectorGetZ(b);
+                turned+=XMVectorGetZ(a)*XMVectorGetX(b)-XMVectorGetX(a)*XMVectorGetZ(b);
+                fixed+=XMVectorGetY(a)*XMVectorGetY(b);
+            }
+            const float likeness=fixed+std::hypot(same,turned);
+            if(likeness<=best)continue;
+            best=likeness;
+            nearest=seated*XMMatrixRotationY(std::atan2(turned,same))*XMMatrixTranslation(0,along,0)*weapon;
+        }
+        return nearest;
     }
     static float preference(const char* name,float fallback,float low,float high) {
         char text[32]{};GetEnvironmentVariableA(name,text,sizeof(text));
@@ -801,7 +778,7 @@ struct EddieLobby::Impl {
             *XMMatrixTranslation(0,guitarY-.28f,0)*weapon;
         const XMMATRIX desiredPalm=palm(0)*XMLoadFloat4x4(&bones[wrist].inverse)*wristWorld;
         XMFLOAT4X4 constrained;XMStoreFloat4x4(&constrained,desiredPalm);
-        auto frettingHand=left;frettingHand.squeeze=1;arm(0,frettingHand,body,&constrained);
+        auto frettingHand=left;frettingHand.squeeze=1;arm(0,frettingHand,body,&constrained,&onNeck);
         const XMMATRIX actual=palm(0)*XMLoadFloat4x4(&bones[wrist].inverse)*XMLoadFloat4x4(&posed[wrist])*body;
         if(length(actual.r[3]-desiredPalm.r[3])>.10f){posed=unconstrained;finishPlacement();guitarHeld=false;}
         else {
@@ -809,8 +786,9 @@ struct EddieLobby::Impl {
             const float index=std::clamp(left.trigger,0.f,1.f);
             const float middle=(left.buttons&blvr_xr_bridge::ControllerPrimaryClick)?1.f:.05f;
             const float ring=(left.buttons&blvr_xr_bridge::ControllerSecondaryClick)?1.f:.05f;
-            const std::array<float,5> strengths{index,middle,ring,.65f,1.f};
-            fitGrip(0,posed,weapon*XMMatrixInverse(nullptr,body),true,&strengths);
+            // Fingers hover just off the strings until they press a note.
+            const auto press=[](float strength){return .8f+.2f*strength;};
+            poseFingers(0,{1,press(index),press(middle),press(ring),press(.65f)},&onNeck);
             fingerNote=ring>.5f?3u:middle>.5f?2u:1u;
             guitarFret=neck.fret(guitarY);
         }
@@ -1069,11 +1047,9 @@ struct EddieLobby::Impl {
             XMStoreFloat3(&axeTip,tip);
         }
         if(selected==2&&tracked[0]&&tracked[1]) {
-            const int index=bone("Rt_Index3"),previous=bone("Rt_Index2");
-            const XMVECTOR referenceTip=position(index)+(position(index)-position(previous))*.72f;
-            const XMVECTOR tip=XMVector3TransformCoord(referenceTip,XMLoadFloat4x4(&bones[index].inverse)*XMLoadFloat4x4(&posed[index]));
-            XMStoreFloat3(&pickingHand,XMVector3TransformCoord(tip,body*XMMatrixInverse(nullptr,XMLoadFloat4x4(&nav))));
-            XMStoreFloat3(&strum,XMVector3TransformCoord(tip,body*XMMatrixInverse(nullptr,XMLoadFloat4x4(&weapons[0]))));
+            const XMVECTOR pick=pickAt(right.gripPose);
+            XMStoreFloat3(&pickingHand,pick);
+            XMStoreFloat3(&strum,XMVector3TransformCoord(pick,XMLoadFloat4x4(&nav)*XMMatrixInverse(nullptr,XMLoadFloat4x4(&weapons[0]))));
         }
         bool gesture=false;
         const bool shoulderBusy=selected==1?(shoulders[1].inside||shoulders[1].armed):
@@ -1454,34 +1430,13 @@ bool EddieLobby::initialize(ID3D11Device* device,ID3D11DeviceContext* context,co
         }
         if(stream.peek()!=std::ifstream::traits_type::eof()) throw std::runtime_error("Trailing Eddie cache data");
         for(int hand=0;hand<2;++hand) {
-            std::array<XMFLOAT4X4,MaxBones> model;
-            for(size_t i=0;i<p.bones.size();++i)model[i]=p.bones[i].reference;
-            const int wrist=p.bone(hand==0?"Lf_Wrist":"Rt_Wrist");
-            const XMMATRIX stockPalm=p.palm(hand);
-            // Measured contact locations in the owned weapon's coordinates.
-            // These socket calibrations are independent of an animation take.
-            const XMVECTOR gripCenter=hand==0?XMVectorSet(GuitarNeck::X,.28f,GuitarNeck::Z,1):
-                XMVectorSet(-.068336f,.201650f,-.035816f,1);
-            // Weapon +Y is the haft/neck, +Z the blade/string face. Align the
-            // handle with OpenXR grip -Z while retaining the measured contact
-            // position. Correct the socket, never the player's hand rotation.
-            const float side=hand==0?1.f:-1.f;
-            XMMATRIX weaponToPalm(XMVectorSet(0,side,0,0),XMVectorSet(side,0,0,0),
-                XMVectorSet(0,0,-1,0),XMVectorSet(0,0,0,1));
-            weaponToPalm.r[3]=XMVectorSetW(-XMVector3TransformNormal(gripCenter,weaponToPalm),1);
-            const XMMATRIX heldWeapon=weaponToPalm*stockPalm;
-            // An empty hand closes around its controller, not a guitar neck.
-            // Fretting performs its own absolute fit at the live neck contact.
-            XMMATRIX controllerToPalm=weaponToPalm;
-            controllerToPalm.r[3]=XMVectorSetW(-XMVector3TransformNormal(
-                XMVectorSet(-.068336f,.201650f,-.035816f,1),weaponToPalm),1);
-            p.fitGrip(hand,model,controllerToPalm*stockPalm,false);
-            for(size_t i=0;i<p.bones.size();++i) {
-                const int parent=p.bones[i].parent;
-                const XMMATRIX local=parent>=0?XMLoadFloat4x4(&model[i])*XMMatrixInverse(nullptr,XMLoadFloat4x4(&model[parent])):XMLoadFloat4x4(&model[i]);
-                XMStoreFloat4x4(&p.gripLocal[hand][i],local);
-            }
-            XMStoreFloat4x4(&p.gripWeapon[hand],heldWeapon*XMMatrixInverse(nullptr,XMLoadFloat4x4(&model[wrist])));
+            p.bindHand(hand);
+            // Weapon +Y is the haft/neck, +Z the blade/string face. Seat the
+            // handle in the closed hand; never turn the player's hand to it.
+            const XMMATRIX inPalm=hand==0?
+                HandArticulation::inPalm(hand,HandArticulation::GuitarNeck,XMVectorSet(GuitarNeck::MiddleX,GuitarNeck::MiddleY,GuitarNeck::MiddleZ,1)):
+                HandArticulation::inPalm(hand,HandArticulation::AxeHaft,XMVectorSet(0,.201650f,0,1));
+            XMStoreFloat4x4(&p.gripWeapon[hand],inPalm*p.palm(hand)*XMLoadFloat4x4(&p.bones[p.bone(hand==0?"Lf_Wrist":"Rt_Wrist")].inverse));
         }
         ComPtr<ID3DBlob> vs,ps,errors;
         HRESULT hr=D3DCompile(Shader,std::strlen(Shader),"eddie_lobby",nullptr,nullptr,"vsMain","vs_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&vs,&errors);
@@ -1571,41 +1526,28 @@ bool EddieLobby::visualTest(const std::filesystem::path& assets,const std::files
         auto& calibration=*lobby.impl_;
         std::array<XMFLOAT4X4,MaxBones> referenceModel;
         for(size_t i=0;i<calibration.bones.size();++i)referenceModel[i]=calibration.bones[i].reference;
-        // Reattaching a support/fretting hand must not curl an already fitted
-        // pose again. Check the actual owned hierarchy, for both contact types.
-        for(int hand=0;hand<2;++hand)for(bool guitar:{false,true}) {
-            auto fitted=referenceModel;
-            const int wrist=calibration.bone(hand==0?"Lf_Wrist":"Rt_Wrist");
-            const XMMATRIX weapon=XMLoadFloat4x4(&calibration.gripWeapon[hand])*XMLoadFloat4x4(&referenceModel[wrist]);
-            calibration.fitGrip(hand,fitted,weapon,guitar);
-            const auto once=fitted;
-            for(int repeat=0;repeat<10;++repeat)calibration.fitGrip(hand,fitted,weapon,guitar);
-            for(size_t i=0;i<calibration.bones.size();++i)for(unsigned element=0;element<16;++element)
-                if(std::fabs(reinterpret_cast<const float*>(&once[i])[element]-reinterpret_cast<const float*>(&fitted[i])[element])>.0002f)
-                    throw std::runtime_error("Repeated weapon contact compounds finger deformation");
-        }
-        // Exercise both thumb chains through all squeeze fractions. Their
-        // authored local lengths/scale must survive grip fitting and blending.
-        for(int hand=0;hand<2;++hand)for(int segment=1;segment<=3;++segment) {
-            const int joint=calibration.bone(((hand==0?std::string("Lf_"):std::string("Rt_"))+"Thumb"+std::to_string(segment)).c_str());
-            const auto& bone=calibration.bones[joint];
-            const XMMATRIX neutral=XMLoadFloat4x4(&bone.reference)*XMLoadFloat4x4(&calibration.bones[bone.parent].inverse);
-            XMVECTOR ns,nq,nt;XMMatrixDecompose(&ns,&nq,&nt,neutral);
-            const float limits[]{.70f,.65f,.50f};
-            for(int step=0;step<=20;++step) {
-                const XMMATRIX local=blendMatrices(neutral,XMLoadFloat4x4(&calibration.gripLocal[hand][joint]),float(step)/20);
-                XMVECTOR s,q,t;
-                if(!XMMatrixDecompose(&s,&q,&t,local)||length(t-nt)>.0001f||length(s-ns)>.0001f)
-                    throw std::runtime_error("Thumb grip changed authored segment length or scale");
-                const float angle=2*std::acos(std::clamp(std::fabs(XMVectorGetX(XMVector4Dot(q,nq))),0.f,1.f));
-                if(!std::isfinite(angle)||angle>limits[segment-1]+.001f)
-                    throw std::runtime_error("Thumb grip folds beyond its local joint limit");
-                if(segment>1) {
-                    const XMVECTOR axis=calibration.thumbHingeAxis(hand,bone.parent,referenceModel);
-                    const XMMATRIX rotation=XMMatrixTranspose(XMMatrixRotationQuaternion(nq))*XMMatrixRotationQuaternion(q);
-                    if(length(XMVector3TransformNormal(axis,rotation)-axis)>.001f)
-                        throw std::runtime_error("Thumb knuckle twists outside its anatomical bend plane");
-                }
+        // A closed hand meets what it holds: every finger wraps, none sinks in,
+        // and each joint only turns, at the length it was modelled.
+        for(int hand=0;hand<2;++hand) {
+            const auto fits=[&](const HandArticulation::Wrap& wrap,const HandArticulation::Held& held,const char* what) {
+                if(calibration.hands.penetration(hand,wrap,held)>.008f)throw std::runtime_error(std::string("A finger sinks into the ")+what);
+                for(const auto& finger:wrap)if(finger[2]<.1f)throw std::runtime_error(std::string("A finger never bends round the ")+what);
+            };
+            fits(calibration.onHaft[hand],HandArticulation::AxeHaft,"axe");
+            fits(calibration.inCar[hand],hand==0?HandArticulation::WheelRim:HandArticulation::ShifterKnob,hand==0?"steering wheel":"shifter");
+            if(hand==0)fits(calibration.onNeck,HandArticulation::GuitarNeck,"guitar neck");
+            for(int f=0;f<HandArticulation::Fingers;++f)for(int j=0;j<HandArticulation::Joints;++j) {
+                const auto& bone=calibration.bones[calibration.fingerBone[hand][f][j]];
+                const XMMATRIX modelled=XMLoadFloat4x4(&bone.reference)*XMLoadFloat4x4(&calibration.bones[bone.parent].inverse);
+                for(const HandArticulation::Wrap* held:std::initializer_list<const HandArticulation::Wrap*>{nullptr,&calibration.onHaft[hand],&calibration.inCar[hand]})
+                    for(int step=0;step<=20;++step) {
+                        const XMMATRIX local=calibration.hands.joint(hand,f,j,float(step)/20,held);
+                        XMVECTOR s,q,t;
+                        if(!XMMatrixDecompose(&s,&q,&t,local)||length(t-modelled.r[3])>.0001f||length(s-XMVectorSplatOne())>.001f)
+                            throw std::runtime_error("A finger joint stretched or came apart");
+                        const float bend=XMVectorGetX(XMVector3AngleBetweenNormals(XMVector3Normalize(local.r[0]),XMVector3Normalize(modelled.r[0])));
+                        if(!std::isfinite(bend)||bend>1.75f)throw std::runtime_error("A finger joint bends further than a finger can");
+                    }
             }
         }
         const auto solvedPalm=[&](int hand) {
@@ -1628,10 +1570,12 @@ bool EddieLobby::visualTest(const std::filesystem::path& assets,const std::files
                 for(int hand=0;hand<2;++hand) {
                     const XMMATRIX actual=solvedPalm(hand),grip=matrix(frame.controllers[hand].gripPose);
                     if(length(actual.r[3]-grip.r[3])>.002f)throw std::runtime_error("Metric rig cannot reach neutral controller");
-                    // Full hand pose has the correct outward palm normal and
-                    // little-to-index direction, independently of equipment.
+                    // The palm faces out and the controller's tube crosses it at
+                    // the slant of a handle, independently of equipment.
+                    const float thumbward=HandArticulation::side(hand);
+                    const XMVECTOR tube=XMVector3TransformNormal(XMVectorSet(thumbward*std::cos(HandArticulation::Slant),0,-std::sin(HandArticulation::Slant),0),actual);
                     if(XMVectorGetX(XMVector3Dot(XMVector3Normalize(actual.r[1]),grip.r[0]))*(hand==0?-1.f:1.f)<.999f
-                        ||XMVectorGetX(XMVector3Dot(XMVector3Normalize(actual.r[0]),-grip.r[2]))*(hand==0?1.f:-1.f)<.999f)
+                        ||XMVectorGetX(XMVector3Dot(XMVector3Normalize(tube),-grip.r[2]))<.999f)
                         throw std::runtime_error("Anatomical palm does not follow OpenXR grip axes");
                     XMStoreFloat4x4(&openingPalms[hand],actual);
                 }
@@ -1649,6 +1593,20 @@ bool EddieLobby::visualTest(const std::filesystem::path& assets,const std::files
                         throw std::runtime_error("Entering gameplay changes hand size or calibration");
                 }
             }
+        }
+        // Near, far or out of reach, the upper and lower arm share one hinge
+        // and the elbow never locks out: anything else folds the skin.
+        for(int hand=0;hand<2;++hand)for(float reach:{.25f,.45f,.65f,1.2f})for(float raised:{-.7f,-.2f,.4f}) {
+            auto pose=frame;auto& at=pose.controllers[hand].gripPose.position;
+            at[0]=HandArticulation::side(hand)*-.30f;at[1]=pose.hmdPose.position[1]+raised;at[2]=-reach;
+            calibration.selected=0;lobby.update(pose,1.f/90,true);
+            const char* names[2][3]{{"Lf_Shoulder","Lf_Elbow","Lf_Wrist"},{"Rt_Shoulder","Rt_Elbow","Rt_Wrist"}};
+            int joint[3];for(int k=0;k<3;++k)joint[k]=calibration.bone(names[hand][k]);
+            const XMVECTOR modelled=XMVector3Cross(calibration.position(joint[1])-calibration.position(joint[0]),calibration.position(joint[2])-calibration.position(joint[1]));
+            const auto carried=[&](int b){return XMVector3Normalize(XMVector3TransformNormal(modelled,XMLoadFloat4x4(&calibration.bones[b].inverse)*XMLoadFloat4x4(&calibration.posed[b])));};
+            const XMVECTOR upper=point(calibration.posed[joint[1]])-point(calibration.posed[joint[0]]),lower=point(calibration.posed[joint[2]])-point(calibration.posed[joint[1]]);
+            if(XMVectorGetX(XMVector3Dot(carried(joint[0]),carried(joint[1])))<.999f)throw std::runtime_error("The arm twists at the elbow");
+            if(XMVectorGetX(XMVector3AngleBetweenVectors(upper,lower))<.42f)throw std::runtime_error("The elbow locks out straight");
         }
         // Looking through vertical must neither spin the body/guitar nor move
         // a held controller out of the IK solution. Test both sides of the pole.
@@ -1954,11 +1912,10 @@ bool EddieLobby::visualTest(const std::filesystem::path& assets,const std::files
         frame.controllers[0].gripPose.position[0]=-.28f;frame.controllers[0].gripPose.position[1]=1.25f;frame.controllers[0].gripPose.position[2]=-.38f;
         frame.controllers[0].squeeze=frame.controllers[1].squeeze=0;
         lobby.update(frame,1.f/90);
-        const int fingertip=rig.bone("Rt_Index3"),previousFinger=rig.bone("Rt_Index2");
-        const XMVECTOR referenceTip=rig.position(fingertip)+(rig.position(fingertip)-rig.position(previousFinger))*.72f;
+        const int fingertip=rig.bone("Rt_Index3");
         auto fingerAt=[&](float x,float z=.06f) {
             const XMVECTOR target=XMVector3TransformCoord(XMVectorSet(x,-.25f,z,1),XMLoadFloat4x4(&rig.weapons[0]));
-            const XMVECTOR current=XMVector3TransformCoord(referenceTip,XMLoadFloat4x4(&rig.bones[fingertip].inverse)*XMLoadFloat4x4(&rig.posed[fingertip])*XMLoadFloat4x4(&rig.root));
+            const XMVECTOR current=XMVector3TransformCoord(rig.pickAt(frame.controllers[1].gripPose),XMLoadFloat4x4(&rig.nav));
             for(int k=0;k<3;++k)frame.controllers[1].gripPose.position[k]+=XMVectorGetByIndex(target-current,k);
         };
         fingerAt(-.045f);rig.motionValid=false;lobby.update(frame,1.f/90);

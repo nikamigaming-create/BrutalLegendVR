@@ -4,6 +4,7 @@
 #include "shadow_transform.h"
 #include "head_neck_ik.h"
 #include "../bridge/eddie_dimensions.h"
+#include "../bridge/arm_posture.h"
 #include "../bridge/native_hand_bridge.h"
 #include "../input/control_bindings.h"
 #include <DirectXMath.h>
@@ -196,10 +197,12 @@ void SolveLiveArm(float model[MaxBones][16],int hand,FXMMATRIX requested) {
     XMMATRIX wristDelta=XMMatrixInverse(nullptr,Load(model[wrist]))*requested;
     const XMVECTOR raw=requested.r[3];
     const XMVECTOR direction=XMVector3Normalize(Length(raw-s)>.0001f?raw-s:w-s);
-    const float d=std::clamp(Length(raw-s),std::fabs(upper-lower)+.001f,upper+lower-.002f);
+    const float d=std::clamp(Length(raw-s),std::fabs(upper-lower)+.001f,blvr_rig::ArmReach(upper,lower));
     const XMVECTOR target=s+direction*d;
     wristDelta=wristDelta*XMMatrixTranslationFromVector(target-raw);
-    const XMVECTOR pole=XMVectorSet(hand==0?.65f:-.65f,-.5f,-.25f,0);
+    const XMMATRIX handDelta=XMMatrixInverse(nullptr,Load(model[wrist]))*requested;
+    const XMVECTOR knuckles=binding.middle[hand]>=0?XMVector3TransformCoord(Load(model[binding.middle[hand]]).r[3],handDelta):raw+direction;
+    const XMVECTOR pole=blvr_rig::ElbowPole(hand,raw-knuckles);
     XMVECTOR bend=pole-direction*XMVector3Dot(pole,direction);
     if(Length(bend)<.001f) {
         const XMVECTOR fallback=std::fabs(XMVectorGetY(direction))<.9f?XMVectorSet(0,-1,0,0):XMVectorSet(0,0,1,0);
@@ -207,8 +210,12 @@ void SolveLiveArm(float model[MaxBones][16],int hand,FXMMATRIX requested) {
     }
     const float along=(upper*upper-lower*lower+d*d)/(2*d);
     const XMVECTOR joint=s+direction*along+XMVector3Normalize(bend)*std::sqrt((std::max)(0.f,upper*upper-along*along));
-    const XMMATRIX upperDelta=XMMatrixTranslationFromVector(-s)*Aim(e-s,joint-s)*XMMatrixTranslationFromVector(s);
-    const XMMATRIX lowerDelta=XMMatrixTranslationFromVector(-e)*Aim(w-e,target-joint)*XMMatrixTranslationFromVector(joint);
+    const auto modelled=[&](int bone){return Load(binding.reference[bone]).r[3];};
+    const XMVECTOR modelledHinge=XMVector3Cross(modelled(elbow)-modelled(shoulder),modelled(wrist)-modelled(elbow));
+    const auto hinge=[&](int bone){return XMVector3TransformNormal(modelledHinge,XMMatrixInverse(nullptr,Load(binding.reference[bone]))*Load(model[bone]));};
+    const XMVECTOR bentHinge=XMVector3Cross(bend,direction);
+    const XMMATRIX upperDelta=XMMatrixTranslationFromVector(-s)*blvr_rig::TurnOnHinge(e-s,hinge(shoulder),joint-s,bentHinge)*XMMatrixTranslationFromVector(s);
+    const XMMATRIX lowerDelta=XMMatrixTranslationFromVector(-e)*blvr_rig::TurnOnHinge(w-e,hinge(elbow),target-joint,bentHinge)*XMMatrixTranslationFromVector(joint);
     for(unsigned i=0;i<editedCount;++i) {
         if(Descendant(i,wrist))Store(model[i],Load(model[i])*wristDelta);
         else if(Descendant(i,elbow))Store(model[i],Load(model[i])*lowerDelta);
@@ -232,22 +239,34 @@ void SolveLiveArm(float model[MaxBones][16],int hand,FXMMATRIX requested) {
     }
 }
 // The point a closed fist wraps around: between wrist and knuckles, on the palm side.
-XMVECTOR Palm(int hand,FXMVECTOR wrist,FXMVECTOR middle,FXMVECTOR index,GXMVECTOR pinky) {
-    const XMVECTOR back=XMVector3Cross(middle-wrist,index-pinky)*(hand==0?-1.f:1.f);
-    return XMVectorLerp(wrist,middle,.75f)-XMVector3Normalize(back)*.035f;
+struct GripPose {XMVECTOR at,along;};
+// Where a closed hand holds something this thick, and how a bar lies in it.
+GripPose HeldAt(int hand,float radius,FXMVECTOR wrist,FXMVECTOR middle,FXMVECTOR index,GXMVECTOR pinky) {
+    const XMVECTOR fingers=XMVector3Normalize(middle-wrist);
+    const XMVECTOR back=XMVector3Normalize(XMVector3Cross(fingers,index-pinky)*(hand==0?-1.f:1.f));
+    const XMVECTOR thumbward=XMVector3Cross(fingers,back)*(hand==0?1.f:-1.f);
+    return {XMVectorLerp(wrist,middle,.85f)-back*(blvr_rig::PalmDepth+radius),
+        thumbward*std::cos(blvr_rig::HandleSlant)+fingers*std::sin(blvr_rig::HandleSlant)};
 }
 bool HasPalm(int hand) {return binding.wrist[hand]>=0&&binding.middle[hand]>=0&&binding.index[hand]>=0&&binding.pinky[hand]>=0;}
 // Carry a hand to the thing it is holding and bend that arm to suit.
-void CloseHandOn(const ShifterGrip& grip,const float world[16],float skins[MaxBones][16]) {
-    if(!HasPalm(grip.hand))return;
+void CloseHandOn(int hand,const CarHold& hold,const float world[16],float skins[MaxBones][16]) {
+    if(!HasPalm(hand))return;
     float model[MaxBones][16]{};
     for(unsigned i=0;i<editedCount;++i)Store(model[i],Load(binding.reference[i])*Load(skins[i]));
     const auto joint=[&](int bone){return Load(model[bone]).r[3];};
-    const int h=grip.hand,wrist=binding.wrist[h];
-    const XMVECTOR knob=XMVector3TransformCoord(XMVectorSet(grip.knob[0],grip.knob[1],grip.knob[2],1),XMMatrixInverse(nullptr,Load(world)));
-    const XMVECTOR gap=knob-Palm(h,joint(wrist),joint(binding.middle[h]),joint(binding.index[h]),joint(binding.pinky[h]));
-    SolveLiveArm(model,h,Load(model[wrist])*XMMatrixTranslationFromVector(gap));
-    for(unsigned i=0;i<editedCount;++i)if(binding.arm[i]&&binding.leftArm[i]==(h==0))
+    const int wrist=binding.wrist[hand];
+    const XMMATRIX toBody=XMMatrixInverse(nullptr,Load(world));
+    const XMVECTOR target=XMVector3TransformCoord(XMVectorSet(hold.at[0],hold.at[1],hold.at[2],1),toBody);
+    const GripPose grip=HeldAt(hand,hold.radius,joint(wrist),joint(binding.middle[hand]),joint(binding.index[hand]),joint(binding.pinky[hand]));
+    XMVECTOR along=XMVector3TransformNormal(XMVectorSet(hold.along[0],hold.along[1],hold.along[2],0),toBody);
+    XMMATRIX turn=XMMatrixIdentity();
+    if(Length(along)>.001f) {
+        along=XMVector3Normalize(along);
+        turn=Aim(grip.along,XMVectorGetX(XMVector3Dot(grip.along,along))<0?-along:along);
+    }
+    SolveLiveArm(model,hand,Load(model[wrist])*XMMatrixTranslationFromVector(-grip.at)*turn*XMMatrixTranslationFromVector(target));
+    for(unsigned i=0;i<editedCount;++i)if(binding.arm[i]&&binding.leftArm[i]==(hand==0))
         Store(skins[i],XMMatrixInverse(nullptr,Load(binding.reference[i]))*Load(model[i]));
 }
 bool ArticulateNeck(const float headToBody[16],float skins[MaxBones][16]) {
@@ -635,10 +654,10 @@ bool PlayerViewRig_TrackedPalm(const blvr_xr_bridge::RigFrame& rig,const float h
        !(rig.trackedHandMask&(1u<<hand))||!HasPalm(hand))return false;
     const auto joint=[&](int bone){return (Load(binding.reference[bone])*Load(rig.skinToHead[bone])*Load(headWorld)).r[3];};
     XMStoreFloat3(reinterpret_cast<XMFLOAT3*>(palm),
-        Palm(hand,joint(binding.wrist[hand]),joint(binding.middle[hand]),joint(binding.index[hand]),joint(binding.pinky[hand])));
+        HeldAt(hand,.04f,joint(binding.wrist[hand]),joint(binding.middle[hand]),joint(binding.index[hand]),joint(binding.pinky[hand])).at);
     return std::isfinite(palm[0])&&std::isfinite(palm[1])&&std::isfinite(palm[2]);
 }
-bool PlayerViewRig_ApplyTracked(const blvr_xr_bridge::RigFrame& rig,const float headWorld[16],bool nativeDrivingPose,bool wheelGrip,ShifterGrip shifter) {
+bool PlayerViewRig_ApplyTracked(const blvr_xr_bridge::RigFrame& rig,const float headWorld[16],bool nativeDrivingPose,bool wheelGrip,const CarHolds& holds) {
     solvedNeckValid=false;
     if(!editedSkin||!editedSnapshot||rig.boneCount>blvr_xr_bridge::RigBones||rig.boneCount!=binding.count||rig.skeletonSignature!=binding.signature||rig.selectedWeapon>2||
        rig.version!=blvr_xr_bridge::RigVersion||rig.structBytes!=sizeof(rig)||rig.trackedHandMask>3||rig.supportHeld>1||
@@ -667,12 +686,12 @@ bool PlayerViewRig_ApplyTracked(const blvr_xr_bridge::RigFrame& rig,const float 
         for(int i=0;i<2;++i)MultiplyCameraMatrices(rig.weaponToHead[i],headWorld,transformedWeapons[i]);
         if(!nativeDrivingPose&&!RetargetLive(rig,headToBody,world,transformedSkin,transformedWeapons))return false;
         if(nativeDrivingPose)for(unsigned i=0;i<editedCount;++i) {
-            if(binding.arm[i]&&(!wheelGrip||shifter.hand==1||binding.leftArm[i])&&
+            if(binding.arm[i]&&(!wheelGrip||holds.hand[1].held||binding.leftArm[i])&&
                 (rig.trackedHandMask&(binding.leftArm[i]?1u:2u)))continue;
             transformedSkin[i][15]=1;
             for(int r=0;r<3;++r)for(int c=0;c<4;++c)transformedSkin[i][c*4+r]=savedSkin[i][r*4+c];
         }
-        if(nativeDrivingPose&&shifter.hand>=0)CloseHandOn(shifter,world,transformedSkin);
+        if(nativeDrivingPose)for(int k=0;k<2;++k)if(holds.hand[k].held)CloseHandOn(k,holds.hand[k],world,transformedSkin);
         if(!ArticulateNeck(headToBody,transformedSkin))return false;
         for(unsigned i=0;i<editedCount;++i) {
             for(int r=0;r<3;++r)for(int c=0;c<4;++c)editedSkin[i*12+r*4+c]=transformedSkin[i][c*4+r];

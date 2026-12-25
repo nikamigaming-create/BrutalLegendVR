@@ -7,8 +7,8 @@
 #include <filesystem>
 #include <fstream>
 static unsigned expectedSoloNote=0;
-static BLVR::ShifterInput shifter;
-namespace BLVR { unsigned CameraHook_GetSoloNextNote() {return expectedSoloNote;} ShifterInput CarShifter_Input() {return shifter;} }
+static BLVR::CarInput shifter;
+namespace BLVR { unsigned CameraHook_GetSoloNextNote() {return expectedSoloNote;} CarInput CarControls_Input() {return shifter;} }
 static std::array<unsigned,256> uiKeyCounts{};
 static bool __fastcall UiTestEvent(void*,void*,const uint32_t* event) {
     if(event[0]==5&&event[2]<uiKeyCounts.size())++uiKeyCounts[event[2]];

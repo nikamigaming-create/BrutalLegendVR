@@ -57,8 +57,8 @@ Use **Reset guitar placement** to return to these settings. Saving a changed
 height, distance or angle also resets the manually placed guitar.
 While driving, hold right grip to grab the wheel, then turn your hand around
 a wheel arc or rotate your wrist. Release to move the right arm freely. The
-left arm remains tracked. The left hand opens when its grip is released; it never snaps to
-the wheel. Weapons are stowed while mounted and the previous selection returns
+left arm remains tracked. Close the left grip beside the rim and that hand holds the wheel and
+rides round with it; release to let go. Only the right hand steers. Weapons are stowed while mounted and the previous selection returns
 on dismount. Left stick overrides hand steering immediately. Right trigger accelerates and left trigger
 brakes/reverses.
 

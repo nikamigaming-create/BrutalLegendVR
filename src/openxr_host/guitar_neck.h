@@ -6,7 +6,10 @@ namespace blvr_xr_host {
 // Where a hand can hold the guitar's neck, in the instrument's own metres:
 // +Y runs up the neck and +Z out of the strings.
 struct GuitarNeck {
-    static constexpr float X=.103506f,Z=.014298f;
+    // The point of it a hand at height .28 closes round.
+    static constexpr float MiddleX=.0141f,MiddleY=.2841f,MiddleZ=.0243f;
+    // Where the palm is when the hand is closed on it.
+    static constexpr float X=.0941f,Z=.0130f;
     static constexpr float Lowest=.12f;
     static constexpr float Frets=12;
     // A hand takes the neck within Reach, and keeps it until SlipReach.

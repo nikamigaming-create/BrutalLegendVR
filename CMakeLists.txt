@@ -41,7 +41,7 @@ set(BLVR_SOURCES
     src/bootstrap/audio_capture.cpp
     src/camera/camera_hook.cpp
     src/camera/player_view_rig.cpp
-    src/camera/car_shifter.cpp
+    src/camera/car_controls.cpp
     src/camera/first_person_geometry.cpp
     src/camera/terrain_projection.cpp
     src/camera/camera_relative_effects.cpp
@@ -108,8 +108,8 @@ if(BLVR_BUILD_NATIVE_INPUT_TEST)
     add_executable(blvr_control_config_test tests/control_config.cpp src/input/control_config.cpp)
     target_compile_definitions(blvr_control_config_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
     add_executable(blvr_navigation_test tests/vr_navigation.cpp)
-    add_executable(blvr_car_shifter_test tests/car_shifter.cpp src/camera/car_shifter.cpp)
-    target_compile_definitions(blvr_car_shifter_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    add_executable(blvr_car_controls_test tests/car_controls.cpp src/camera/car_controls.cpp)
+    target_compile_definitions(blvr_car_controls_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     add_executable(blvr_player_view_rig_test tests/player_view_rig.cpp src/camera/player_view_rig.cpp)
     target_sources(blvr_player_view_rig_test PRIVATE src/input/control_config.cpp)
     target_compile_definitions(blvr_player_view_rig_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)

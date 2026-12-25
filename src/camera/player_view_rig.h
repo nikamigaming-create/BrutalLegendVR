@@ -15,10 +15,12 @@ void* PlayerViewRig_ResolveMount(void* playerActor);
 bool PlayerViewRig_Begin(void* scene, void* playerActor, float eyeWorld[3], bool mounted=false);
 // Collection must use the same anatomical seat/root policy as stereo rendering.
 bool PlayerViewRig_ReadLiveEyeAnchor(void* playerActor,bool mounted,float eyeWorld[3]);
-// Which hand, if any, holds the car's shifter, and where the knob is.
-struct ShifterGrip {int hand=-1;float knob[3]{};};
+// What each hand has hold of in the car, in world space: the middle of the thing
+// under the hand, its thickness, and the way it runs if it is a bar.
+struct CarHold {bool held=false;float at[3]{},along[3]{},radius=0;};
+struct CarHolds {CarHold hand[2];};
 bool PlayerViewRig_TrackedPalm(const blvr_xr_bridge::RigFrame&,const float headWorld[16],int hand,float palm[3]);
-bool PlayerViewRig_ApplyTracked(const blvr_xr_bridge::RigFrame&,const float headWorld[16],bool nativeDrivingPose=false,bool wheelGrip=true,ShifterGrip shifter={});
+bool PlayerViewRig_ApplyTracked(const blvr_xr_bridge::RigFrame&,const float headWorld[16],bool nativeDrivingPose=false,bool wheelGrip=true,const CarHolds& holds={});
 void PlayerViewRig_PublishRenderedUi(uint64_t sourceFrame,uint64_t poseFrame,
     int64_t displayTime,uint64_t epoch,const float headWorld[16],bool mounted);
 bool PlayerViewRig_ReadTracked(uint64_t frame,int64_t displayTime,uint64_t epoch,

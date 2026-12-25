@@ -14,7 +14,7 @@
 #include "camera_relative_effects.h"
 #include "first_person_geometry.h"
 #include "player_view_rig.h"
-#include "car_shifter.h"
+#include "car_controls.h"
 #include "world_presentation_owner.h"
 #include "completed_world_tail.h"
 #include "native_build_ui.h"
@@ -1670,15 +1670,15 @@ static uint32_t __cdecl RenderSceneCandidateDispatch(void* renderer, void* conte
         touch.a=hands.right.a;touch.b=hands.right.b;touch.x=hands.left.x;touch.y=hands.left.y;
         touch.leftClick=hands.left.stickClick;touch.rightClick=hands.right.stickClick;touch.menu=hands.left.menu||hands.right.menu;
         const bool wheelGrip=!haveHands||!hands.right.tracked||TouchValue(touch,ActiveBindings().wheelGrip)>.6f;
-        ShifterHand shifterHands[2];
+        CarHand carHands[2];
         const float squeeze[2]{hands.left.squeeze,hands.right.squeeze};
         for(int k=0;k<2;++k) {
-            shifterHands[k].tracked=haveHands&&PlayerViewRig_TrackedPalm(rig,headWorld,k,shifterHands[k].palm);
-            shifterHands[k].closed=squeeze[k]>.6f;
+            carHands[k].tracked=haveHands&&PlayerViewRig_TrackedPalm(rig,headWorld,k,carHands[k].palm);
+            carHands[k].closed=squeeze[k]>.6f;
         }
         const bool nitroButton=haveHands&&TouchValue(touch,ActiveBindings().actions[Boost].input)>.5f;
-        const ShifterGrip shifter=CarShifter_Begin(context,car,shifterHands,nitroButton);
-        PlayerViewRig_ApplyTracked(rig,headWorld,mounted,wheelGrip,shifter);
+        const CarHolds holds=CarControls_Begin(context,car,carHands,nitroButton);
+        PlayerViewRig_ApplyTracked(rig,headWorld,mounted,wheelGrip,holds);
     }
     uint64_t sourceFrameId = ++g_StereoSourceFrame;
     if (sourceFrameId == 0) sourceFrameId = ++g_StereoSourceFrame;
@@ -1755,7 +1755,7 @@ static uint32_t __cdecl RenderSceneCandidateDispatch(void* renderer, void* conte
 
     g_StereoEyeIndex = -1;
     g_RenderingStereoCandidate = false;
-    CarShifter_End();
+    CarControls_End();
     PlayerViewRig_End();
     return renderResult;
 }

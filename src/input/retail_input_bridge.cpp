@@ -1,6 +1,6 @@
 #include "retail_input_bridge.h"
 #include "../camera/camera_hook.h"
-#include "../camera/car_shifter.h"
+#include "../camera/car_controls.h"
 #include "touch_controls.h"
 #include "pose_controls.h"
 #include "ui_navigation_dedup.h"
@@ -273,7 +273,7 @@ uintptr_t __cdecl HookBuild(void* state, const void* record, int mask, int conte
         touch.soloRadial=(right.activeFlags&SoloRadialMetadata)!=0;
         touch.buildRadial=(right.activeFlags&BuildRadialMetadata)!=0;
         touch.driving=(right.activeFlags&DrivingMetadata)!=0;
-        const ShifterInput shifter=CarShifter_Input();
+        const CarInput shifter=CarControls_Input();
         touch.shifterNitro=shifter.nitro;
         touch.guitarFretting=leftActive&&(right.activeFlags&GuitarFretMetadata)!=0;
         touch.hostRadial=rightActive&&(right.activeFlags&HostRadialMetadata)!=0;
