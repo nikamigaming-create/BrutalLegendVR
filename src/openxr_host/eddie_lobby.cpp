@@ -2444,6 +2444,18 @@ bool EddieLobby::openingTest(const std::filesystem::path& assets,const std::file
             if(!poke)still("guardian-poked");
             prod(.12f,.6f,10);look(-.05f,.75f,poke==2?55:70,poke==2?"guardian-horns":poke?"guardian-sulks":"guardian-shrugs");
         }
+        look(-.05f,.75f,480,"guardian-calm");
+        const XMFLOAT3 face=p.guardian.shades();
+        const auto take=[&](float from,float to,bool grip,int frames){for(int i=0;i<=frames;++i) {
+            const float t=from+(to-from)*AlbumOpening::smooth(static_cast<float>(i)/static_cast<float>(frames));
+            const OpeningRehearsal::Reach hands[2]{{low},{{face.x+(-.10f-face.x)*t,face.y+(1.58f-face.y)*t,face.z+(-.42f-face.z)*t},0,true,grip,true}};r.advance(-.05f,.55f,hands);
+        }};
+        take(1,.08f,false,50);still("shades-reach");take(.08f,.08f,true,4);
+        if(mind.shades!=GuardianMind::Shades::Held)throw std::runtime_error("The Guardian's glasses cannot be taken");
+        take(.08f,1,true,50);still("shades-taken");
+        take(1,1,true,static_cast<int>(GuardianMind::Borrow/step));
+        if(mind.shades==GuardianMind::Shades::Held||mind.act!=GuardianMind::Horns)throw std::runtime_error("The Guardian never called his glasses home");
+        take(1,1,false,60);still("shades-home");
         // Out of the room, then a story film sits the player down again.
         for(int i=0;i<5;++i){lobby.watch(false,16.f/9,step);r.advance(-.15f,0,away,0);}
         p.selected=1;

@@ -16,6 +16,7 @@ public:
     void load(ID3D11Device*,ID3D11DeviceContext*,const std::filesystem::path& file,float scale); // throws
     bool ready() const;
     GuardianMind& mind();
+    DirectX::XMFLOAT3 shades() const; // where his sunglasses belong, in the room
     void update(float dt,Sight);
     const std::vector<StageMesh>& meshes() const;
     ID3D11Buffer* palette() const;

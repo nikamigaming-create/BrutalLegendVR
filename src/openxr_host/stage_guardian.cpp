@@ -102,7 +102,10 @@ struct StageGuardian::Body {
         XMMATRIX now=worn;
         if(mind.shades==Shades::Held) {
             if(shadesBefore!=Shades::Held)XMStoreFloat4x4(&shadesInHand,worn*XMMatrixInverse(nullptr,hand));
-            now=XMLoadFloat4x4(&shadesInHand)*hand;XMStoreFloat4x4(&shadesFrom,now);
+            // Grabbed from anywhere near, they settle between finger and thumb.
+            XMMATRIX held=XMLoadFloat4x4(&shadesInHand);
+            held.r[3]=XMVectorLerp(held.r[3],XMVectorSet(0,.01f,-.07f,1),smooth(mind.shadesTime/.25f));
+            now=held*hand;XMStoreFloat4x4(&shadesFrom,now);
         } else if(mind.shades==Shades::Returning) {
             const float part=smooth(mind.shadesTime/GuardianMind::ShadesFly);const XMMATRIX from=XMLoadFloat4x4(&shadesFrom);
             for(int row=0;row<4;++row)now.r[row]=XMVectorLerp(from.r[row],worn.r[row],part);
@@ -117,6 +120,7 @@ struct StageGuardian::Body {
 StageGuardian::StageGuardian():body_(std::make_unique<Body>()) {}
 StageGuardian::~StageGuardian()=default;
 bool StageGuardian::ready() const {return !body_->meshes.empty();}
+XMFLOAT3 StageGuardian::shades() const {return body_->shadesAt;}
 GuardianMind& StageGuardian::mind() {return body_->mind;}
 const std::vector<StageMesh>& StageGuardian::meshes() const {return body_->meshes;}
 ID3D11Buffer* StageGuardian::palette() const {return body_->palette.Get();}
