@@ -10,7 +10,8 @@
 namespace blvr_xr_host {
 struct StageMesh {
     ID3D11Buffer* vertices=nullptr;ID3D11Buffer* indices=nullptr;unsigned count=0;
-    ID3D11ShaderResourceView* texture=nullptr;DirectX::XMFLOAT4 color{1,1,1,1};
+    ID3D11ShaderResourceView* texture=nullptr;ID3D11ShaderResourceView* bump=nullptr;ID3D11ShaderResourceView* gloss=nullptr;
+    DirectX::XMFLOAT4 color{1,1,1,1};DirectX::XMFLOAT3 shine{};
     DirectX::XMFLOAT4X4 world{};bool skinned=false;
 };
 struct StageView {
@@ -25,6 +26,8 @@ struct StageView {
     // A film watched from the seat: where its screen hangs, and how much of the
     // player's hands is Eddie (1) rather than their own (0).
     const DirectX::XMFLOAT4X4* screen=nullptr;float eddie=1,flash=0,filmCrop=1;
+    // Somebody else in the room, and how hard the stage is answering him.
+    const std::vector<StageMesh>* guest=nullptr;ID3D11Buffer* guestPalette=nullptr;float fury=0;
     unsigned frame=0; // both eyes of one frame share a shadow map
 };
 // Concert stage built from the player's own copy of the game, and the album
@@ -36,7 +39,9 @@ public:
     bool ready() const;
     bool filmsReady() const;
     void restart();
-    void play(const AlbumOpening&); // advance the current film once per frame
+    // Advance the films once per frame. A live player never waits for a late
+    // picture; a rehearsal waits, so that every run shows the same one.
+    void play(const AlbumOpening&,float time,bool live);
     void render(ID3D11RenderTargetView*,unsigned width,unsigned height,const StageView&);
 private:
     struct Impl;std::unique_ptr<Impl> impl_;

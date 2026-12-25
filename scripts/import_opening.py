@@ -15,10 +15,11 @@ import subprocess
 import wave
 
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter
 
 import build_eddie_rig as rig
 import fit_filmed_hands as filmed
+import import_guardian
 from import_eddie_assets import extract, resources
 
 MOVIES = 'Data/UI/FrontEnd/Movies'
@@ -27,7 +28,14 @@ MOVIES = 'Data/UI/FrontEnd/Movies'
 HANDS_AT = 18.57
 BEATS = .35, 1.05, 1.75  # AlbumOpening::Beats: the stage lights
 FILMS = {'lay': ('pretitle.bik', None, None), 'idle': ('attract_mode.bik', 14.2, None),
-         'open': ('title-newgame.bik', None, None), 'zoom': ('newgame_zoom-in.bik', None, None)}
+         'zoom': ('newgame_zoom-in.bik', None, None)}
+# The stage screen plays the game's own Ironheade loop when it has nothing on.
+REEL = 'Data/Cutscenes/FactionA_Jumbotron.bik'
+# The sleeve's three faces, each from a film frame with nobody's hands in it.
+# Corners in film pixels: top left, top right, bottom right, bottom left.
+SLEEVE = (('title-newgame.bik', ((358, 73), (927, 71), (943, 661), (310, 644))),   # front cover
+          ('newgame_zoom-in.bik', ((349, 95), (921, 79), (942, 669), (310, 665))),  # inside left
+          ('continue.bik', ((379, 87), (950, 73), (979, 664), (346, 661))))         # inside right
 
 A00 = 'buildings/group_a/a00_megabuilding/'
 SPIKES = 'environments/interiors/motorforge/model/rockyspikesa'
@@ -67,6 +75,8 @@ def films(installation, output, ffmpeg, held_at):
                                 '-ar', '48000', str(output/(name+'.wav'))], capture_output=True, timeout=60)
         if audio.returncode:
             (output/(name+'.wav')).unlink(missing_ok=True)
+    run(ffmpeg, '-i', installation/REEL, '-an', '-vf', 'scale=512:512:flags=lanczos', '-c:v', 'libx264', '-preset', 'fast',
+        '-crf', '19', '-pix_fmt', 'yuv420p', output/'reel.mp4')
 
 
 def stills(ffmpeg, path, start, count):
@@ -100,6 +110,33 @@ def spread(plane, radius):
 def rgba(path, rgb, alpha):
     pixels = np.dstack([np.clip(rgb, 0, 255), np.clip(alpha, 0, 1)*255]).astype(np.uint8)
     path.write_bytes(struct.pack('<2I', pixels.shape[1], pixels.shape[0])+pixels.tobytes())
+
+
+def sleeve(output, faces):
+    """The album's faces squared up side by side, for the one that opens in 3D."""
+    side = 720
+    sheet = Image.new('RGBA', (side*len(faces), side))
+    for index, (picture, corners) in enumerate(faces):
+        (ax, ay), (bx, by), (cx, cy), (dx, dy) = corners
+        flat = Image.fromarray(picture).transform((side, side), Image.Transform.QUAD,
+                                                  (ax, ay, dx, dy, cx, cy, bx, by), Image.Resampling.BICUBIC)
+        sheet.paste(flat, (index*side, 0))
+    pixels = np.asarray(sheet)
+    rgba(output/'sleeve.rgba', pixels[..., :3], np.ones(pixels.shape[:2]))
+
+
+def bare(empty, corners):
+    """The table once the album has slid aside: planks where the sleeve lay."""
+    mask = Image.new('L', empty.shape[1::-1])
+    ImageDraw.Draw(mask).polygon(corners, fill=255)
+    covered = blur(np.asarray(mask.filter(ImageFilter.MaxFilter(25)), np.float32)/255, 7)[..., None]
+    # The lamplight there continues what falls on the planks around it.
+    y, x = np.mgrid[-1:1:empty.shape[0]*1j, -1:1:empty.shape[1]*1j]
+    terms = np.stack([np.ones_like(x), x, y, x*y, x*x, y*y], axis=-1)
+    clear = covered[..., 0] < .02
+    fit = np.linalg.lstsq(terms[clear][::7], np.log(np.maximum(empty.mean(axis=2), 2))[clear][::7], rcond=None)[0]
+    lamp = np.exp(terms @ fit)
+    return empty*(1-covered)+desk(empty)/88*lamp[..., None]*covered
 
 
 def desk(empty):
@@ -151,6 +188,8 @@ def hands(installation, output, ffmpeg):
     rgba(output/'table.rgba', empty, wide)
     rgba(output/'skin.rgba', result, matte)
     rgba(output/'wood.rgba', desk(empty), np.ones((height, width)))
+    rgba(output/'bare.rgba', bare(empty, SLEEVE[0][1]), np.ones((height, width)))
+    sleeve(output, [(stills(ffmpeg, movies/source, 0, 1)[0], corners) for source, corners in SLEEVE])
     places = dict(held_at=round(HANDS_AT-.15+(best+1)*1001/30000, 4))
     for name, side in (('left', x < .5), ('right', x >= .5)):
         ys, xs = np.nonzero(core & side)
@@ -187,8 +226,8 @@ class Textures:
         return self.slots[name]
 
 
-def stage(installation, output, log=print):
-    entries, meshes, instances, models = index(installation), [], [], {}
+def stage(entries, output, log=print):
+    meshes, instances, models = [], [], {}
     textures = Textures(entries)
     temporary = output/'stage.mesh'
     try:
@@ -204,9 +243,12 @@ def stage(installation, output, log=print):
                     beam = bool(re.search(r'cone|spotlightbeam|lightbeam|lightray', sub['material'], re.I))
                     diffuse = textures.get(value('DiffuseTexture'), 1024)
                     normal = textures.get(value('Normal1Texture'), 1024)
+                    gloss = textures.get(value('GlossTexture'), 512)
+                    shine = ([float(v) for v in re.findall(r'[-\d.]+', value('SpecularColor'))]+[0, 0, 0])[:3]
                     chrome = 'chrome' in sub['material'].lower() or bool(value('EnvironmentMapTexture'))
                     glow = 'light_tintable' in sub['material'].lower() and not beam
-                    meshes.append((sub, diffuse, normal, 1 if beam else 2 if glow else 0, colour+[1.0 if chrome else 0.0]))
+                    kind = 1 if beam else 2 if glow else 0
+                    meshes.append((sub, (diffuse, normal, gloss), kind, colour+[1.0 if chrome else 0.0], shine))
                 models[name] = (first, len(meshes)-first, min(float(m[0]['p'][:, 1].min()) for m in meshes[first:]))
                 log(f"Stage: {name.rsplit('/', 1)[-1]} ({len(meshes)-first} surfaces)")
             first, count, floor = models[name]
@@ -216,12 +258,12 @@ def stage(installation, output, log=print):
     finally:
         temporary.unlink(missing_ok=True)
     with (output/'stage.cache').open('wb') as stream:
-        stream.write(b'BLVSTG01'+struct.pack('<3I', len(textures.blobs), len(meshes), len(instances)))
+        stream.write(b'BLVSTG02'+struct.pack('<3I', len(textures.blobs), len(meshes), len(instances)))
         for blob in textures.blobs:
             stream.write(blob)
-        for sub, diffuse, normal, kind, colour in meshes:
+        for sub, maps, kind, colour, shine in meshes:
             count, triangles = len(sub['p']), sub['triangles']
-            stream.write(struct.pack('<2iI4f2I', diffuse, normal, kind, *colour, count, triangles.size))
+            stream.write(struct.pack('<3iI7f2I', *maps, kind, *colour, *shine, count, triangles.size))
             v = np.zeros(count, dtype=[('p', '<f4', 3), ('n', '<f4', 3), ('uv', '<f4', 2), ('w', '<f4', 4), ('j', '<u4', 4)])
             v['p'], v['n'], v['uv'] = sub['p'], sub['n'], sub['uv']
             stream.write(v.tobytes())
@@ -292,6 +334,48 @@ def sounds(output):
         place(arrive, beat+.02, band(1.9, 60, 900)*np.minimum(1, t*18)*np.exp(-t*2.1), .8)
     write('arrive.wav', arrive)
 
+    def string(pitch, length, damping=.996):
+        """One plucked string: noise going round a loop that dulls it."""
+        loop = random.uniform(-1, 1, int(rate/pitch))
+        turns = int(length*rate/len(loop))+1
+        rounds = [loop]
+        for _ in range(turns):
+            rounds.append((rounds[-1]*.52+np.roll(rounds[-1], 1)*.48)*damping)
+        return np.concatenate(rounds)[:int(length*rate)]
+
+    def chord(root, length, drive=7):
+        """Root, fifth and octave through an overdriven amp."""
+        mix = sum(string(root*ratio, length) for ratio in (1, 1.4983, 2, 2.004))
+        lows = np.fft.rfft(np.tanh(mix*drive))
+        f = np.fft.rfftfreq(int(length*rate), 1/rate)
+        lows *= 1/(1+(70/np.maximum(f, 1))**4)/(1+(f/4200)**6)  # what a speaker cabinet lets out
+        return np.fft.irfft(lows, int(length*rate))
+
+    def jingle(length, count):
+        track = np.zeros(int(length*rate))
+        t = np.arange(int(.35*rate))/rate
+        for _ in range(count):
+            f = random.uniform(2600, 7800)
+            place(track, random.uniform(0, length-.4)**1.3, np.sin(2*np.pi*f*t)*np.exp(-t*random.uniform(18, 40)), .22)
+        return track
+
+    poke = np.zeros(int(1.1*rate))
+    place(poke, 0, boom(.3, 90), .5)
+    place(poke, .01, jingle(1, 26), 1)
+    write('poke.wav', poke)
+    shades = np.zeros(int(1.2*rate))
+    t = np.arange(int(.5*rate))/rate
+    place(shades, 0, np.sin(2*np.pi*(1400*t+1500*t*t))*np.exp(-t*7), .35)
+    place(shades, .05, jingle(1, 10), .8)
+    write('shades.wav', shades)
+    horns = np.zeros(int(5.2*rate))
+    for at, root, length in ((0, 82.4, .30), (.30, 82.4, .16), (.46, 98, .32), (.78, 110, .32), (1.10, 82.4, 3.9)):
+        t = np.arange(int(length*rate))/rate
+        place(horns, at, chord(root, length)*np.minimum(1, (length-t)*18), .42)
+        place(horns, at, boom(min(length, .5), 60), .5)
+    place(horns, 1.10, band(2.6, 60, 900)*np.exp(-np.arange(int(2.6*rate))/rate*1.6), .7)
+    write('horns.wav', horns)
+
 
 def build(installation, output, ffmpeg=None, log=print):
     ffmpeg = ffmpeg or shutil.which('ffmpeg')
@@ -312,7 +396,9 @@ def build(installation, output, ffmpeg=None, log=print):
     films(installation, output, ffmpeg, places['held_at'])
     log('Films ready')
     sounds(output)
-    stage(installation, output, log)
+    entries = index(installation)
+    stage(entries, output, log)
+    import_guardian.build(entries, output, log)
     (output/'opening.json').write_text(json.dumps(dict(hands=places), indent=2))
 
 

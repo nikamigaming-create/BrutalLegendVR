@@ -15,7 +15,7 @@ struct AlbumOpening {
     // 31.5 cm LP fixes the film's true size.
     static constexpr float Width=.672f,Height=.378f;
     static constexpr float PalmX=.272f,PalmZ=.078f;
-    static constexpr float LayTime=3.9f,IdleTime=4.88f,OpenTime=1.06f,GatefoldTime=1.f,ZoomTime=3.95f,ArriveTime=3.6f;
+    static constexpr float LayTime=3.9f,IdleTime=4.88f,OpenTime=1.3f,GatefoldTime=1.f,ZoomTime=3.95f,ArriveTime=3.6f;
     static constexpr float Beats[3]{.35f,1.05f,1.75f};
     struct Input { bool tracked=false; float x=0,z=0,height=1; };
     struct Hand {
@@ -26,7 +26,7 @@ struct AlbumOpening {
     float time=0;
     std::array<Hand,2> hands{};
     unsigned cues[2]{};
-    float held=0;
+    float held=0,answered=0; // answered: how bright the light was when the player met it
 
     static float smooth(float v) {v=std::clamp(v,0.f,1.f);return v*v*(3-2*v);}
     void start() {*this={};enter(Lay);}
@@ -69,7 +69,7 @@ struct AlbumOpening {
                 for(int side=0;side<2;++side) {
                     hands[side]={};hands[side].bound=true;hands[side].rest=input[side].height;cues[side]|=CueBound;
                 }
-                enter(Lifting);
+                answered=invitation();enter(Lifting);
             }
         } else if(phase==Lifting) {
             bool complete=true;
@@ -80,8 +80,9 @@ struct AlbumOpening {
                     const float lift=p.height-hand.rest;
                     // Peeling only ever goes forward, so a wobble cannot push
                     // the hand back into the photograph.
-                    hand.swell=(std::max)(hand.swell,smooth((lift-.012f)/.065f));
-                    hand.follow=(std::max)(hand.follow,smooth((lift-.015f)/.12f));
+                    // It also takes a moment, however far the hand has got.
+                    hand.swell=(std::max)(hand.swell,(std::min)(smooth((lift-.012f)/.065f),hand.swell+dt*2.2f));
+                    hand.follow=(std::max)(hand.follow,(std::min)(smooth((lift-.015f)/.12f),hand.follow+dt*3));
                     if(!hand.lifted&&lift>.03f){hand.lifted=true;cues[side]|=CuePeel;}
                 }
                 // One hand free and the other lost or idle: bring it along.
@@ -103,7 +104,7 @@ struct AlbumOpening {
                     touched=true;cues[side]|=CueTouch;
                 }
             }
-            if(touched||time>12)enter(Opening);
+            if(touched||time>12){answered=glow();enter(Opening);}
         } else if(phase==Opening&&time>=OpenTime)enter(Gatefold);
         else if(phase==Gatefold&&time>=GatefoldTime)enter(Zoom);
         else if(phase==Zoom&&time>=ZoomTime)enter(Arrive);
@@ -112,7 +113,16 @@ struct AlbumOpening {
             if(time>=ArriveTime)enter(Done);
         }
     }
+    // Light round the filmed hands asks for the player's, and fades once met.
+    float invitation() const {return phase==Invite?smooth(time/1.2f):phase==Lifting?answered*(1-smooth(time/.6f)):0.f;}
+    // PRESS START lights up under the player's hand and dies away once pressed.
+    float glow() const {return phase==Cover?smooth(time/1.2f):phase==Opening?answered*(1-smooth(time/.4f)):0.f;}
+    // The cover swings right over while the album slides across to make room.
+    float swing() const {return phase==Opening?smooth(time/OpenTime):phase>Opening?1.f:0.f;}
+    // The drawn sleeve gives way to the film that starts from the same picture.
+    static constexpr float HandOver=.3f;
+    float sleeve() const {return phase==Opening||phase==Gatefold?1.f:phase==Zoom?1-smooth(time/HandOver):0.f;}
     // The gatefold leaves the table, turns to face the player and closes round.
-    float rise() const {return phase==Zoom?smooth(time/2.1f):phase>Zoom?1.f:0.f;}
+    float rise() const {return phase==Zoom?smooth((time-HandOver)/2.f):phase>Zoom?1.f:0.f;}
 };
 }

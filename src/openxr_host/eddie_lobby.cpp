@@ -5,6 +5,7 @@
 #include "roadie_room.h"
 #include "opening_stage.h"
 #include "movie_seat.h"
+#include "stage_guardian.h"
 #include "../bridge/eddie_dimensions.h"
 #include "../bridge/native_hand_bridge.h"
 #include "../bridge/blvr_ui_bridge.h"
@@ -16,6 +17,8 @@
 #include <wrl/client.h>
 #include <wincodec.h>
 #include <algorithm>
+#include <deque>
+#include <random>
 #include <cstdio>
 #include <array>
 #include <cmath>
@@ -302,9 +305,12 @@ struct EddieLobby::Impl {
     // The album opening. Room space: floor y=0, player at the origin, -Z ahead.
     OpeningStage stage;AlbumOpening show;
     // Story films, watched as yourself from the same room.
+    // The Guardian of Metal keeps the player company there.
+    StageGuardian guardian;
     MovieSeat seat;float filmAspect=16.f/9,filmCrop=1;unsigned weaponBeforeFilm=0;bool seatPending=false;
     XMFLOAT4X4 screenRoom{};bool layFilmHands=false;
-    bool showPending=false,skipHeld=true,showSound=false;
+    bool showPending=false,skipHeld=true;
+    bool showLive=false; // sound plays and films may drop frames; a rehearsal is silent and exact
     std::filesystem::path showData;
     unsigned frameCount=0,showCues[2]{};
     std::string openingNote;
@@ -361,13 +367,18 @@ struct EddieLobby::Impl {
         }
     }
     void sound(const char* name) const {
-        if(showSound)PlaySoundW((showData/name).c_str(),nullptr,SND_FILENAME|SND_ASYNC|SND_NODEFAULT);
+        if(showLive)PlaySoundW((showData/name).c_str(),nullptr,SND_FILENAME|SND_ASYNC|SND_NODEFAULT);
+    }
+    void castShadow(int hand,const XMFLOAT3& onTable) {
+        palmShadow[hand]={onTable.x-(hand?1.f:-1.f)*AlbumOpening::PalmX,onTable.z-AlbumOpening::PalmZ};
+        palmLift[hand]=(std::max)(0.f,onTable.y-.02f);
     }
     void advanceShow(blvr_xr_bridge::PoseBridge& input,float dt) {
         showCues[0]=showCues[1]=0;
-        if(!opening){if(show.active()){show.finish();if(showSound)PlaySoundW(nullptr,nullptr,0);}showPending=false;return;}
+        if(!opening){if(show.active()){show.finish();if(showLive)PlaySoundW(nullptr,nullptr,0);}showPending=false;return;}
         if(showPending){showPending=false;stage.restart();show.start();skipHeld=true;sound("lay.wav");}
         if(!show.active())return;
+        if(show.onTable())selected=0; // bare hands, whatever they last held
         const XMMATRIX inverse=XMMatrixInverse(nullptr,tableRoom()*roomToWorld());
         std::array<AlbumOpening::Input,2> palms;bool skip=false;
         for(int hand=0;hand<2;++hand) {
@@ -378,9 +389,8 @@ struct EddieLobby::Impl {
             if(p.tracked) {
                 XMFLOAT3 at;XMStoreFloat3(&at,XMVector3TransformCoord((matrix(c.gripPose)*XMLoadFloat4x4(&nav)).r[3],inverse));
                 p.x=at.x;p.z=at.z;p.height=at.y;
-                palmShadow[hand]={at.x-(hand?1.f:-1.f)*AlbumOpening::PalmX,at.z-AlbumOpening::PalmZ};
-                palmLift[hand]=(std::max)(0.f,at.y-.02f);
-            } else palmLift[hand]=4;
+                if(show.phase<AlbumOpening::Lifting)castShadow(hand,at);
+            } else if(show.phase<AlbumOpening::Lifting)palmLift[hand]=4;
         }
         const auto before=show.phase;
         show.update(dt,palms,skip&&!skipHeld);skipHeld=skip;
@@ -392,13 +402,29 @@ struct EddieLobby::Impl {
         if(show.phase!=before) {
             if(show.phase==AlbumOpening::Opening)sound("open.wav");
             if(show.phase==AlbumOpening::Zoom)sound("pull.wav");
-            if(show.phase==AlbumOpening::Arrive)sound("arrive.wav");
+            if(show.phase==AlbumOpening::Arrive){sound("arrive.wav");guardian.mind().enter();}
         }
-        stage.play(show);
         if(show.onTable())for(auto& c:input.controllers) {
             // The table owns both hands: no walking, turning or equipping yet.
             c.trigger=c.squeeze=c.thumbstickX=c.thumbstickY=0;c.buttons=0;
         }
+    }
+    // Room company: he sees the player's head and hands, and answers a touch.
+    void keepCompany(const blvr_xr_bridge::PoseBridge& input,float dt) {
+        if(!opening||!guardian.ready()||(show.active()&&show.onTable()))return;
+        StageGuardian::Sight sight{};const XMMATRIX toRoom=XMLoadFloat4x4(&nav)*XMMatrixInverse(nullptr,roomToWorld());
+        XMStoreFloat3(&sight.senses.head,(matrix(input.hmdPose)*toRoom).r[3]);sight.senses.film=seat.active();
+        for(int hand=0;hand<2;++hand) {
+            const auto& c=input.controllers[hand];sight.senses.tracked[hand]=tracked[hand];
+            const XMMATRIX grip=tracked[hand]?matrix(c.gripPose)*toRoom:XMMatrixIdentity();
+            XMStoreFloat4x4(&sight.hand[hand],grip);XMStoreFloat3(&sight.senses.hand[hand],grip.r[3]);
+            sight.senses.grip[hand]=c.squeeze>.6f&&!equipped[hand];
+        }
+        guardian.update(dt,sight);
+        const unsigned cues=guardian.mind().cues[0]|guardian.mind().cues[1];
+        if(cues&GuardianMind::CueHorns)sound("horns.wav");
+        else if(cues&GuardianMind::CueShadesTaken)sound("shades.wav");
+        else if((cues&GuardianMind::CuePoked)&&guardian.mind().act!=GuardianMind::Horns)sound("poke.wav");
     }
     void layContactPose(XMMATRIX body) {
         // Skin the hands flat on the photograph, purely to know which point of
@@ -414,12 +440,20 @@ struct EddieLobby::Impl {
         }
         context->UpdateSubresource(contactPalette.Get(),0,nullptr,laid.data(),0,0);
     }
-    void peelArm(int hand,blvr_xr_bridge::ControllerState controller,XMMATRIX body) {
-        const auto& state=show.hands[hand];XMMATRIX laid=contactPalm(hand);
-        if(tracked[hand]&&state.follow>0) {
+    struct SeenPalm {XMFLOAT4X4 pose{};float trust=0;} lastPalm[2];
+    void peelArm(int hand,blvr_xr_bridge::ControllerState controller,XMMATRIX body,float dt) {
+        // Out of the controller's sight a hand waits where it was, then glides
+        // to wherever the controller turns up.
+        const auto& state=show.hands[hand];auto& seen=lastPalm[hand];
+        if(state.follow<=0)seen.trust=1;
+        if(!tracked[hand])seen.trust=0;
+        else {
+            seen.trust=(std::min)(1.f,seen.trust+dt/.35f);
             const XMMATRIX live=XMMatrixScaling(handScale,handScale,handScale)*palmOffset(hand)*matrix(controller.gripPose)*XMLoadFloat4x4(&nav);
-            laid=blendMatrices(laid,live,state.follow);
+            XMStoreFloat4x4(&seen.pose,seen.trust>=1?live:blendMatrices(XMLoadFloat4x4(&seen.pose),live,AlbumOpening::smooth(seen.trust)));
         }
+        XMFLOAT3 at;XMStoreFloat3(&at,XMVector3TransformCoord(XMLoadFloat4x4(&seen.pose).r[3],XMMatrixInverse(nullptr,tableRoom()*roomToWorld())));castShadow(hand,at);
+        const XMMATRIX laid=state.follow>0?blendMatrices(contactPalm(hand),XMLoadFloat4x4(&seen.pose),state.follow):contactPalm(hand);
         controller.squeeze*=state.follow;XMFLOAT4X4 palmPose;XMStoreFloat4x4(&palmPose,laid);arm(hand,controller,body,&palmPose);
     }
     int bone(const char* name) const {
@@ -828,7 +862,7 @@ struct EddieLobby::Impl {
             XMStoreFloat4x4(&nav,XMMatrixIdentity());
             XMStoreFloat4x4(&panel,XMMatrixTranslation(0,2.10f,-3.1f)*XMMatrixRotationY(uprightHeading(matrix(head)))*
                 XMMatrixTranslation(head.position[0],floorY,head.position[2]));
-            layFilmHands=!handOf.empty();
+            layFilmHands=!handOf.empty();guardian.mind().attend();
         }
         if(seat.active()) {
             selected=0;action=-1;actionPulseUntil=0;motionValid=false;resetAxe();supportHeld=false;guitarHeld=false;
@@ -957,7 +991,7 @@ struct EddieLobby::Impl {
             tracked[hand]=(controller.activeFlags&blvr_xr_bridge::ControllerGripPose)!=0&&usablePose(controller.gripPose);
             equipped[hand]=tracked[hand] && hand==1 && selected==1;
             if(equipped[hand]) controller.squeeze=1;
-            if(album&&show.phase==AlbumOpening::Lifting)peelArm(hand,controller,body);
+            if(album&&show.phase>=AlbumOpening::Lifting)peelArm(hand,controller,body,dt);
             else if(tracked[hand]) arm(hand,controller,body);
         }
         if(selected==2)chestGuitar(input,body,headWorld,dt,!commandMode&&!pause&&!(nativeSolo&1u)&&!shoulders[0].claimed);
@@ -974,7 +1008,10 @@ struct EddieLobby::Impl {
         if(album&&show.phase==AlbumOpening::Lifting)loosenHands(body);
         // Gameplay exports the CPU pose to the native renderer. This host GPU
         // palette is consumed only by the opening room, including while driving.
-        if(opening)context->UpdateSubresource(palette.Get(),0,nullptr,skin.data(),0,0);
+        if(opening) {
+            context->UpdateSubresource(palette.Get(),0,nullptr,skin.data(),0,0);
+            stage.play(show,clock,showLive);keepCompany(input,dt);
+        }
         // Contact is the skinned index fingertip, in this exact rendered rig.
         const XMMATRIX buttonWorld=XMMatrixTranslation(0,-1.06f,.16f)*XMLoadFloat4x4(&panel);
         const XMMATRIX invButton=XMMatrixInverse(nullptr,buttonWorld);
@@ -1130,7 +1167,9 @@ struct EddieLobby::Impl {
                 StageMesh m;m.vertices=mesh.vb.Get();m.indices=mesh.ib.Get();m.count=mesh.count;m.texture=mesh.texture.Get();m.color=mesh.color;
                 XMStoreFloat4x4(&m.world,transform*toRoom);m.skinned=mesh.group==0;rig.push_back(m);
             }
-            look.rig=&rig;stage.render(target,w,h,look);return;
+            look.rig=&rig;
+            if(guardian.ready()&&!show.onTable()){look.guest=&guardian.meshes();look.guestPalette=guardian.palette();look.fury=guardian.mind().fury;}
+            stage.render(target,w,h,look);return;
         }
         const float background[]{.018f,.023f,.035f,1}; context->ClearRenderTargetView(target,background);
         context->ClearDepthStencilView(depthView.Get(),D3D11_CLEAR_DEPTH,1,0);
@@ -1321,6 +1360,7 @@ const char* EddieLobby::openingPhase() const {
 }
 bool EddieLobby::openingHolds() const {return impl_->show.active();}
 unsigned EddieLobby::openingCue(unsigned hand) const {return hand<2?impl_->showCues[hand]:0;}
+unsigned EddieLobby::guardianCue(unsigned hand) const {return hand<2&&impl_->opening?impl_->guardian.mind().cues[hand]:0;}
 bool EddieLobby::watch(bool film,float aspect,float seconds,bool wide) {
     auto& p=*impl_;static const bool allowed=Impl::preference("BLVR_MOVIE_ROOM",1,0,1)>.5f;
     p.seat.update(film&&allowed&&p.loaded&&p.latched,seconds);
@@ -1472,13 +1512,15 @@ bool EddieLobby::initialize(ID3D11Device* device,ID3D11DeviceContext* context,co
         p.contactPalette=buffer(device,D3D11_BIND_CONSTANT_BUFFER,nullptr,sizeof(p.skin));
         p.showData=directory/"opening";std::string note;
         p.stage.load(device,context,p.showData,directory.parent_path().parent_path()/"assets/room",note);
+        if(p.stage.ready())try {p.guardian.load(device,context,p.showData/"guardian.cache",p.scale);}
+        catch(const std::exception& missing) {note+=std::string(note.empty()?"":"; ")+"the Guardian stays away: "+missing.what();}
         bool traced=false;
         if(p.stage.filmsReady()) {
             std::ifstream pose(p.showData/"pose.bin",std::ios::binary);
             traced=static_cast<bool>(pose.read(reinterpret_cast<char*>(p.filmedPose),sizeof(p.filmedPose)));
             if(traced)p.prepareLaidHand();else note="filmed hand pose missing; run scripts/import_opening.py";
         }
-        p.showPending=traced&&Impl::preference("BLVR_OPENING_FILM",1,0,1)>.5f;p.showSound=true;
+        p.showPending=traced&&Impl::preference("BLVR_OPENING_FILM",1,0,1)>.5f;p.showLive=true;
         p.openingNote=p.stage.ready()?(note.empty()?"album film and concert stage ready":"concert stage ready; "+note):"using the plain room: "+note;
         p.loaded=true;failure.clear();return true;
     } catch(const std::exception& e) {failure=e.what();return false;}
@@ -1491,7 +1533,7 @@ bool EddieLobby::visualTest(const std::filesystem::path& assets,const std::files
         ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> context;D3D_FEATURE_LEVEL level{};
         check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&device,&level,&context),"Rig test device");
         EddieLobby lobby;if(!lobby.initialize(device.Get(),context.Get(),assets,failure))return false;
-        lobby.impl_->showPending=lobby.impl_->showSound=false;
+        lobby.impl_->showPending=lobby.impl_->showLive=false;
         lobby.impl_->guitarPlacementFile.clear(); // deterministic fixture, no player calibration writes
         std::filesystem::create_directories(output);
         constexpr unsigned width=1200,height=1000;
@@ -2176,7 +2218,7 @@ struct EddieLobby::GuitarRehearsal {
         check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&device,&level,&context),"Guitar rehearsal device");
         std::string failure;
         if(!lobby.initialize(device.Get(),context.Get(),assets,failure))throw std::runtime_error(failure);
-        rig().showPending=rig().showSound=false;
+        rig().showPending=rig().showLive=false;
         rig().guitarPlacementFile.clear();
         frame.flags=blvr_xr_bridge::PoseBridgeHmdValid;frame.producerEpoch=1;
         frame.hmdPose.orientation[3]=1;frame.hmdPose.position[1]=1.7f;
@@ -2271,115 +2313,150 @@ bool EddieLobby::guitarCarryTest(const std::filesystem::path& assets,std::string
     } catch(const std::exception& error) {failure=error.what();return false;}
 }
 
-bool EddieLobby::openingTest(const std::filesystem::path& assets,const std::filesystem::path& output,std::string& failure) {
-    // Plays the whole opening with a scripted player and writes a still of each
-    // moment, so the hand line-up and lighting can be judged by eye.
-    try {
-        ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> context;
+// The opening with a scripted player, drawn into an ordinary picture.
+struct EddieLobby::OpeningRehearsal {
+    float step=1.f/60;
+    ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> context;
+    EddieLobby lobby;blvr_xr_bridge::PoseBridge frame{};
+    unsigned width,height;
+    ComPtr<ID3D11Texture2D> target,staging;ComPtr<ID3D11RenderTargetView> rtv;
+    ID3D11ShaderResourceView* menu=nullptr; // what the game shows on the stage screen
+    // How far each hand is from its filmed twin, and the roll of the wrists.
+    // Or, inRoom, simply a point in the room.
+    struct Reach {XMFLOAT3 at;float lean=0;bool tracked=true,grip=false,inRoom=false;};
+
+    OpeningRehearsal(const std::filesystem::path& assets,unsigned w,unsigned h):width(w),height(h) {
         if(FAILED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context)))
             check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,device.ReleaseAndGetAddressOf(),nullptr,context.ReleaseAndGetAddressOf()),"Opening test device");
-        EddieLobby lobby;if(!lobby.initialize(device.Get(),context.Get(),assets,failure))return false;
-        auto& p=*lobby.impl_;p.showSound=false;p.guitarPlacementFile.clear();
+        std::string failure;if(!lobby.initialize(device.Get(),context.Get(),assets,failure))throw std::runtime_error(failure);
+        auto& p=rig();p.showLive=false;p.guitarPlacementFile.clear();
         if(!p.stage.filmsReady()||p.handOf.empty())throw std::runtime_error("Opening data: "+p.openingNote);
-        p.showPending=true;std::filesystem::create_directories(output);
-        constexpr unsigned width=1280,height=1100;
         D3D11_TEXTURE2D_DESC desc{};desc.Width=width;desc.Height=height;desc.MipLevels=desc.ArraySize=1;
         desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;desc.SampleDesc.Count=1;desc.BindFlags=D3D11_BIND_RENDER_TARGET;
-        ComPtr<ID3D11Texture2D> target,staging;ComPtr<ID3D11RenderTargetView> rtv;
         check(device->CreateTexture2D(&desc,nullptr,&target),"Opening test color");check(device->CreateRenderTargetView(target.Get(),nullptr,&rtv),"Opening test RTV");
         desc.BindFlags=0;desc.Usage=D3D11_USAGE_STAGING;desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;check(device->CreateTexture2D(&desc,nullptr,&staging),"Opening test readback");
-        blvr_xr_bridge::PoseBridge frame{};frame.flags=blvr_xr_bridge::PoseBridgeHmdValid;frame.hmdPose.position[1]=1.7f;frame.hmdPose.orientation[3]=1;
-        unsigned number=0;constexpr float step=1.f/60;
-        const auto advance=[&](float pitch,float yaw,const XMFLOAT3& reach,float lean) {
-            // reach: how far each hand is from its filmed twin; lean: roll of the wrists.
-            XMStoreFloat4(reinterpret_cast<XMFLOAT4*>(frame.hmdPose.orientation),XMQuaternionRotationMatrix(XMMatrixRotationX(pitch)*XMMatrixRotationY(yaw)));
-            ++frame.frameId;
-            for(int hand=0;hand<2;++hand) {
-                auto& c=frame.controllers[hand];c.activeFlags=blvr_xr_bridge::ControllerGripPose|blvr_xr_bridge::ControllerAimPose;
-                if(!p.latched)continue;
-                const float side=hand?1.f:-1.f;
-                const XMMATRIX palmPose=XMMatrixRotationZ(side*lean)*XMMatrixTranslation(side*AlbumOpening::PalmX-side*reach.x,.03f+reach.y,AlbumOpening::PalmZ+reach.z)*
-                    Impl::tableRoom()*p.roomToWorld();
-                const XMMATRIX grip=XMMatrixInverse(nullptr,p.palmOffset(hand))*palmPose;
-                XMFLOAT3 at;XMStoreFloat3(&at,grip.r[3]);c.gripPose.position[0]=at.x;c.gripPose.position[1]=at.y;c.gripPose.position[2]=at.z;
-                XMStoreFloat4(reinterpret_cast<XMFLOAT4*>(c.gripPose.orientation),XMQuaternionRotationMatrix(grip));c.aimPose=c.gripPose;
-            }
-            lobby.update(frame,step);
-        };
+        restart();
+    }
+    Impl& rig() {return *lobby.impl_;}
+    AlbumOpening& show() {return rig().show;}
+    void restart() {
+        rig().show.finish();rig().showPending=true;
+        frame.flags=blvr_xr_bridge::PoseBridgeHmdValid;frame.hmdPose.position[0]=frame.hmdPose.position[2]=0;frame.hmdPose.position[1]=1.7f;
+    }
+    void advance(float pitch,float yaw,const Reach (&hands)[2],bool skip=false) {
+        auto& p=rig();
+        XMStoreFloat4(reinterpret_cast<XMFLOAT4*>(frame.hmdPose.orientation),XMQuaternionRotationMatrix(XMMatrixRotationX(pitch)*XMMatrixRotationY(yaw)));
+        ++frame.frameId;
+        for(int hand=0;hand<2;++hand) {
+            const auto& reach=hands[hand];auto& c=frame.controllers[hand];
+            c.activeFlags=reach.tracked?blvr_xr_bridge::ControllerGripPose|blvr_xr_bridge::ControllerAimPose:0;
+            c.squeeze=reach.grip?1.f:0.f;c.buttons=skip?blvr_xr_bridge::ControllerPrimaryClick:0;
+            if(!p.latched)continue;
+            const float side=hand?1.f:-1.f;
+            const XMMATRIX palm=reach.inRoom?XMMatrixRotationY(yaw)*XMMatrixTranslation(reach.at.x,reach.at.y,reach.at.z):
+                XMMatrixRotationZ(side*reach.lean)*XMMatrixTranslation(side*(AlbumOpening::PalmX-reach.at.x),.03f+reach.at.y,AlbumOpening::PalmZ+reach.at.z)*Impl::tableRoom();
+            const XMMATRIX grip=XMMatrixInverse(nullptr,p.palmOffset(hand))*palm*p.roomToWorld();
+            XMFLOAT3 at;XMStoreFloat3(&at,grip.r[3]);c.gripPose.position[0]=at.x;c.gripPose.position[1]=at.y;c.gripPose.position[2]=at.z;
+            XMStoreFloat4(reinterpret_cast<XMFLOAT4*>(c.gripPose.orientation),XMQuaternionRotationMatrix(grip));c.aimPose=c.gripPose;
+        }
+        lobby.update(frame,step);
+    }
+    void advance(float pitch,float yaw,const XMFLOAT3& at,float lean) {const Reach both[2]{{at,lean},{at,lean}};advance(pitch,yaw,both);}
+    void run(AlbumOpening::Phase until,float limit,float pitch,const XMFLOAT3& reach,float lean) {
+        for(float t=0;show().phase!=until;t+=step){if(t>limit)throw std::runtime_error(std::string("Opening stalled at: ")+lobby.openingPhase());advance(pitch,0,reach,lean);}
+    }
+    void draw() {
+        XrView view{XR_TYPE_VIEW};view.fov={-.82f,.82f,.74f,-.74f};std::memcpy(&view.pose.orientation,frame.hmdPose.orientation,16);std::memcpy(&view.pose.position,frame.hmdPose.position,12);
+        lobby.render(rtv.Get(),width,height,view,menu);
+    }
+    void save(const std::vector<uint8_t>& pixels,const std::filesystem::path& file) const {
+        std::ofstream image(file,std::ios::binary);image<<"P6\n"<<width<<' '<<height<<"\n255\n";
+        std::vector<char> rgb(static_cast<size_t>(width)*height*3);
+        for(size_t i=0;i<rgb.size()/3;++i)std::memcpy(rgb.data()+i*3,pixels.data()+i*4,3);
+        image.write(rgb.data(),static_cast<std::streamsize>(rgb.size()));
+    }
+    std::vector<uint8_t> picture() { // RGBA rows
+        draw();context->CopyResource(staging.Get(),target.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};check(context->Map(staging.Get(),0,D3D11_MAP_READ,0,&mapped),"Opening test map");
+        std::vector<uint8_t> pixels(static_cast<size_t>(width)*height*4);
+        for(unsigned y=0;y<height;++y)std::memcpy(pixels.data()+static_cast<size_t>(y)*width*4,static_cast<const uint8_t*>(mapped.pData)+static_cast<size_t>(y)*mapped.RowPitch,width*4);
+        context->Unmap(staging.Get(),0);return pixels;
+    }
+};
+
+bool EddieLobby::openingTest(const std::filesystem::path& assets,const std::filesystem::path& output,std::string& failure) {
+    // Plays the whole opening and writes a still of each moment, so the hand
+    // line-up and lighting can be judged by eye.
+    try {
+        OpeningRehearsal r(assets,1280,1100);auto& p=r.rig();auto& lobby=r.lobby;const float step=r.step;
+        std::filesystem::create_directories(output);unsigned number=0;
         const auto still=[&](const char* name) {
-            XrView view{XR_TYPE_VIEW};view.fov={-.82f,.82f,.74f,-.74f};std::memcpy(&view.pose.orientation,frame.hmdPose.orientation,16);std::memcpy(&view.pose.position,frame.hmdPose.position,12);
-            lobby.render(rtv.Get(),width,height,view,nullptr);context->CopyResource(staging.Get(),target.Get());
-            D3D11_MAPPED_SUBRESOURCE mapped{};check(context->Map(staging.Get(),0,D3D11_MAP_READ,0,&mapped),"Opening test map");
-            std::ofstream image(output/("opening-"+std::string(number<10?"0":"")+std::to_string(number)+"-"+name+".ppm"),std::ios::binary);++number;
-            image<<"P6\n"<<width<<' '<<height<<"\n255\n";std::vector<char> row(width*3);
-            for(unsigned y=0;y<height;++y) {
-                const auto* line=static_cast<const char*>(mapped.pData)+static_cast<size_t>(y)*mapped.RowPitch;
-                for(unsigned x=0;x<width;++x)std::memcpy(row.data()+x*3,line+x*4,3);
-                image.write(row.data(),static_cast<std::streamsize>(row.size()));
-            }
-            context->Unmap(staging.Get(),0);
-        };
-        const auto run=[&](AlbumOpening::Phase until,float limit,float pitch,const XMFLOAT3& reach,float lean) {
-            for(float t=0;p.show.phase!=until;t+=step){if(t>limit)throw std::runtime_error(std::string("Opening stalled at: ")+lobby.openingPhase());advance(pitch,0,reach,lean);}
+            r.save(r.picture(),output/("opening-"+std::string(number<10?"0":"")+std::to_string(number)+"-"+name+".ppm"));++number;
         };
         const XMFLOAT3 away{.05f,.30f,.16f},down{.02f,.012f,.02f};
-        advance(-.85f,0,away,0);advance(-.85f,0,away,0);
-        for(int i=0;i<120;++i)advance(-.85f,0,away,0);
+        for(int i=0;i<122;++i)r.advance(-.85f,0,away,0);
         still("album-lands");
-        run(AlbumOpening::Invite,14,-.85f,away,0);for(int i=0;i<70;++i)advance(-.85f,0,away,0);
+        r.run(AlbumOpening::Invite,14,-.85f,away,0);for(int i=0;i<70;++i)r.advance(-.85f,0,away,0);
         still("waiting");
-        run(AlbumOpening::Lifting,4,-.85f,down,0);still("bound");
+        r.run(AlbumOpening::Lifting,4,-.85f,down,0);still("bound");
         // A person lifts at their own pace: about a second and a half here.
         constexpr int lift=90;
         for(int i=0;i<=lift;++i) {
             const float t=AlbumOpening::smooth(static_cast<float>(i)/lift);
-            advance(-.85f+.12f*t,0,{down.x,down.y+.19f*t,down.z},-.35f*t);
-            if(i==22)still("lift-a");if(i==36)still("lift-b");if(i==50)still("lift-c");if(i==66)still("lift-d");
+            r.advance(-.85f+.12f*t,0,{down.x,down.y+.19f*t,down.z},-.35f*t);
+            if(i==22)still("lift-a");if(i==29)still("lift-b");if(i==36)still("lift-c");if(i==66)still("lift-d");
         }
         for(int i=0;i<150&&p.show.phase==AlbumOpening::Lifting;++i) {
-            advance(-.73f,0,{down.x,down.y+.19f,down.z},-.35f);
-            if(i==20)still("ember-a");if(i==55)still("ember-b");if(i==85)still("ember-c");
+            r.advance(-.73f,0,{down.x,down.y+.19f,down.z},-.35f);
+            if(i==20)still("ember-a");if(i==55)still("ember-b");
         }
-        for(int i=0;i<60;++i)advance(-.80f,0,{down.x,down.y+.19f,down.z},-.35f);
+        for(int i=0;i<60;++i)r.advance(-.80f,0,{down.x,down.y+.19f,down.z},-.35f);
         still("yours");
-        run(AlbumOpening::Opening,3,-.85f,{.24f,.015f,-.02f},0);
-        for(int i=0;i<30;++i)advance(-.80f,0,away,0);
-        still("opening");run(AlbumOpening::Zoom,4,-.7f,away,0);still("gatefold");
-        for(int i=0;i<230&&p.show.phase==AlbumOpening::Zoom;++i) {
-            const float look=-.7f+.7f*AlbumOpening::smooth(static_cast<float>(i)/110);
-            advance(look,0,away,0);if(i==60)still("pull-a");if(i==115)still("pull-b");if(i==190)still("pull-c");
+        r.run(AlbumOpening::Opening,3,-.85f,{.24f,.015f,-.02f},0);
+        for(int i=0;i<54;++i){r.advance(-.80f,0,away,0);if(i==20)still("opening-a");}
+        still("opening-b");r.run(AlbumOpening::Zoom,4,-.7f,away,0);still("gatefold");
+        for(int i=0;p.show.phase==AlbumOpening::Zoom;++i) {
+            r.advance(-.7f+.7f*AlbumOpening::smooth(static_cast<float>(i)/110),0,away,0);if(i==60)still("pull-a");if(i==115)still("pull-b");if(i==190)still("pull-c");
         }
         for(int i=0;p.show.active()&&i<300;++i) {
-            advance(0,0,away,0);
+            r.advance(0,0,away,0);
             if(i==10)still("dark");if(i==25)still("beat-1");if(i==69)still("beat-2");if(i==111)still("beat-3");
         }
         if(p.show.active())throw std::runtime_error("Opening never finished");
-        for(int i=0;i<120;++i)advance(0,0,away,0);
-        still("stage");
-        const float turns[]{.75f,1.57f,3.14f,-.75f};const char* const names[]{"stage-left","stage-side","stage-behind","stage-right"};
-        for(int i=0;i<4;++i){for(int j=0;j<5;++j)advance(0,turns[i],away,0);still(names[i]);}
-        for(int j=0;j<5;++j)advance(-.6f,0,away,0);
-        still("stage-down");
+        const XMFLOAT3 low{-.05f,-.1f,.16f};
+        const auto look=[&](float pitch,float yaw,int frames,const char* name){for(int i=0;i<frames;++i)r.advance(pitch,yaw,low,0);still(name);};
+        look(0,.75f,20,"guardian-walks");look(0,.75f,150,"guardian-waves");
+        look(0,0,120,"stage");look(0,1.57f,5,"stage-side");look(0,3.14f,5,"stage-behind");look(0,-.75f,5,"stage-right");look(-.6f,0,5,"stage-down");
+        // Prod him three times, then borrow his glasses.
+        auto& mind=p.guardian.mind();
+        const auto prod=[&](float from,float to,int frames){for(int i=0;i<=frames;++i) {
+            const float t=from+(to-from)*static_cast<float>(i)/static_cast<float>(frames);
+            const OpeningRehearsal::Reach hands[2]{{low},{{mind.x*(1-t),1.35f,mind.z*(1-t)},0,true,false,true}};r.advance(-.05f,.75f,hands);
+        }};
+        for(int poke=0;poke<3;++poke) {
+            prod(.6f,.12f,10);if(!mind.fury&&!(poke==2?mind.act==GuardianMind::Horns:mind.act==(poke?GuardianMind::Sulk:GuardianMind::Shrug)))throw std::runtime_error("The Guardian ignored a poke");
+            if(!poke)still("guardian-poked");
+            prod(.12f,.6f,10);look(-.05f,.75f,poke==2?55:70,poke==2?"guardian-horns":poke?"guardian-sulks":"guardian-shrugs");
+        }
         // Out of the room, then a story film sits the player down again.
-        for(int i=0;i<5;++i){lobby.watch(false,16.f/9,step);advance(-.15f,0,away,0);}
+        for(int i=0;i<5;++i){lobby.watch(false,16.f/9,step);r.advance(-.15f,0,away,0);}
         p.selected=1;
-        const auto film=[&](bool on,int frames,float pitch,const XMFLOAT3& hands){for(int i=0;i<frames;++i){lobby.watch(on,16.f/9,step);advance(pitch,0,hands,0);}};
+        const auto film=[&](bool on,int frames,float pitch){for(int i=0;i<frames;++i){lobby.watch(on,16.f/9,step);r.advance(pitch,0,away,0);}};
         const int sit=static_cast<int>(MovieSeat::SitTime/step+.5f),back=static_cast<int>(MovieSeat::ReturnTime/step+.5f);
-        film(true,sit/6,-.05f,away);still("film-a");film(true,sit/3,-.05f,away);still("film-b");
-        film(true,sit,-.05f,away);still("film-seat");
+        film(true,sit/6,-.05f);still("film-a");film(true,sit/3,-.05f);still("film-b");
+        film(true,sit,-.05f);still("film-seat");
         if(!lobby.watching()||p.selected||lobby.selectedWeapon()!=1)throw std::runtime_error("The film seat lost track of Eddie's weapon");
-        film(true,30,-.75f,away);still("film-hands");
+        film(true,30,-.75f);still("film-hands");
         {
             // Graphics time for one frame of both eyes in the seat. The best
             // of many is the one other programs on the card disturbed least.
-            film(true,2,-.05f,away);
+            film(true,2,-.05f);auto* context=r.context.Get();
             ComPtr<ID3D11Query> clocks,begin,end;const D3D11_QUERY_DESC span{D3D11_QUERY_TIMESTAMP_DISJOINT,0},stamp{D3D11_QUERY_TIMESTAMP,0};
-            check(device->CreateQuery(&span,&clocks),"Opening timer");check(device->CreateQuery(&stamp,&begin),"Opening timer");check(device->CreateQuery(&stamp,&end),"Opening timer");
-            XrView view{XR_TYPE_VIEW};view.fov={-.82f,.82f,.74f,-.74f};std::memcpy(&view.pose.orientation,frame.hmdPose.orientation,16);std::memcpy(&view.pose.position,frame.hmdPose.position,12);
+            check(r.device->CreateQuery(&span,&clocks),"Opening timer");check(r.device->CreateQuery(&stamp,&begin),"Opening timer");check(r.device->CreateQuery(&stamp,&end),"Opening timer");
             std::vector<double> ms;
             for(int i=0;i<60;++i) {
-                film(true,1,-.05f,away);context->Begin(clocks.Get());context->End(begin.Get());
-                for(int eye=0;eye<2;++eye)lobby.render(rtv.Get(),width,height,view,nullptr);
+                film(true,1,-.05f);context->Begin(clocks.Get());context->End(begin.Get());
+                r.draw();r.draw();
                 context->End(end.Get());context->End(clocks.Get());context->Flush();
                 D3D11_QUERY_DATA_TIMESTAMP_DISJOINT rate{};UINT64 from=0,to=0;
                 while(context->GetData(clocks.Get(),&rate,sizeof(rate),0)==S_FALSE)Sleep(0);
@@ -2388,11 +2465,115 @@ bool EddieLobby::openingTest(const std::filesystem::path& assets,const std::file
                 if(!rate.Disjoint&&rate.Frequency)ms.push_back(1000.0*static_cast<double>(to-from)/static_cast<double>(rate.Frequency));
             }
             std::sort(ms.begin(),ms.end());
-            if(!ms.empty())std::printf("Film seat: %.1f ms of graphics time per frame at best, %.1f typical (two eyes, %u x %u)\n",ms.front(),ms[ms.size()/2],width,height);
+            if(!ms.empty())std::printf("Film seat: %.1f ms of graphics time per frame at best, %.1f typical (two eyes, %u x %u)\n",ms.front(),ms[ms.size()/2],r.width,r.height);
         }
-        film(false,back/3,-.4f,away);still("film-return-a");film(false,back/3,-.2f,away);still("film-return-b");
-        film(false,back,0,away);
+        film(false,back/3,-.4f);still("film-return-a");film(false,back/3,-.2f);still("film-return-b");
+        film(false,back,0);
         if(lobby.watching()||p.selected!=1)throw std::runtime_error("Leaving the film seat did not give the axe back");
+        failure.clear();return true;
+    } catch(const std::exception& error) {failure=error.what();return false;}
+}
+
+namespace {
+// Average brightness of each 16 x 16 block: fine enough to see a finger pop,
+// coarse enough to ignore film grain.
+struct Blocks {
+    static constexpr unsigned Size=16;
+    unsigned columns=0;std::vector<float> value;
+    Blocks()=default;
+    Blocks(const std::vector<uint8_t>& pixels,unsigned width,unsigned height):columns(width/Size),value(static_cast<size_t>(columns)*(height/Size)) {
+        for(unsigned y=0;y<height/Size*Size;++y)for(unsigned x=0;x<columns*Size;++x) {
+            const auto* c=pixels.data()+(static_cast<size_t>(y)*width+x)*4;
+            value[y/Size*columns+x/Size]+=static_cast<float>(c[0]*3+c[1]*6+c[2])/(10.f*Size*Size);
+        }
+    }
+    float furthestFrom(const Blocks& other) const {
+        float most=0;for(size_t i=0;i<value.size();++i)most=(std::max)(most,std::fabs(value[i]-other.value[i]));return most;
+    }
+    float between(float left,float top,float right,float bottom) const {
+        float sum=0;unsigned count=0;const auto rows=static_cast<unsigned>(value.size()/columns);
+        for(unsigned y=0;y<rows;++y)for(unsigned x=0;x<columns;++x) {
+            const float u=(static_cast<float>(x)+.5f)/static_cast<float>(columns),v=(static_cast<float>(y)+.5f)/static_cast<float>(rows);
+            if(u>left&&u<right&&v>top&&v<bottom){sum+=value[y*columns+x];++count;}
+        }
+        return count?sum/static_cast<float>(count):0;
+    }
+};
+}
+
+bool EddieLobby::openingCheck(const std::filesystem::path& assets,const std::filesystem::path& output,unsigned firstSeed,unsigned trials,unsigned rate,std::string& failure) {
+    // Many different people play the opening. Every frame is measured: the
+    // picture may never jump, the hands may never go back into the photograph,
+    // everybody gets to the stage and its screen is never left blank.
+    try {
+        // At hundreds of steps a second moving hands shift little from one picture to
+        // the next, while anything that truly pops still does so in one.
+        OpeningRehearsal r(assets,640,544);auto& show=r.show();
+        const auto fail=[&](unsigned seed,const std::string& what){throw std::runtime_error("player "+std::to_string(seed)+", "+r.lobby.openingPhase()+" at "+std::to_string(show.time)+" s: "+what);};
+        for(unsigned seed=firstSeed;seed<firstSeed+trials;++seed) {
+            std::mt19937 random(seed);const auto pick=[&](float a,float b){return std::uniform_real_distribution<float>(a,b)(random);};
+            const float pace=pick(.45f,3.5f),lag=pick(0,1.2f),shake=pick(0,.012f),height=pick(.10f,.34f),sway=pick(0,.03f),tilt=pick(-.92f,-.74f);
+            const XMFLOAT3 miss{pick(-.05f,.05f),pick(0,.03f),pick(-.05f,.05f)};
+            const float lostAt=pick(0,2.5f),lostFor=seed%4==1?pick(.1f,.5f):0;const int slow=seed%2;
+            float clock=0,liftClock=0;Blocks before;XMFLOAT3 at[2]{{.05f,.30f,.16f},{.05f,.30f,.16f}};
+            float worst=0,jumped=0;std::string worstAt="nowhere";float swell[2]{},skin[2]{};std::vector<float> steps;
+            std::deque<std::vector<uint8_t>> recent;std::vector<uint8_t> popBefore,popAfter;
+            r.restart();
+            for(;;) {
+                const auto phase=show.phase;
+                // Take small steps only where the picture is judged.
+                r.step=1.f/static_cast<float>(phase>=AlbumOpening::Invite&&phase<AlbumOpening::Zoom?rate:60);
+                clock+=r.step;
+                if(phase==AlbumOpening::Lifting)liftClock+=r.step;
+                OpeningRehearsal::Reach hands[2];
+                for(int hand=0;hand<2;++hand) {
+                    const float side=hand?1.f:-1.f,wave=std::sin(clock*(5.f+static_cast<float>(hand)*1.7f)+static_cast<float>(seed));
+                    const float t=phase<AlbumOpening::Lifting?0:AlbumOpening::smooth((liftClock-.2f-(hand==slow?lag:0))/pace);
+                    XMFLOAT3 aim{miss.x*side+.02f*t,.012f+miss.y+height*t,miss.z+.06f*t};
+                    if(phase<AlbumOpening::Invite||phase>AlbumOpening::Cover)aim={.05f,.30f,.16f};
+                    else if(phase==AlbumOpening::Cover&&hand==1&&show.time>.8f)aim={.24f,.01f,-.02f};
+                    // Nobody's hand arrives in one frame: it closes on its aim.
+                    XMStoreFloat3(&at[hand],XMVectorLerp(XMLoadFloat3(&at[hand]),XMLoadFloat3(&aim),1-std::exp(-r.step*7)));
+                    hands[hand].at={at[hand].x+shake*.5f*wave,at[hand].y+shake*wave*t,at[hand].z};hands[hand].lean=-.35f*t;
+                    hands[hand].tracked=!(phase==AlbumOpening::Lifting&&hand==slow&&liftClock>lostAt&&liftClock<lostAt+lostFor);
+                }
+                r.frame.hmdPose.position[0]=sway*std::sin(clock*1.1f);r.frame.hmdPose.position[2]=sway*std::sin(clock*.8f);
+                const float pitch=phase<AlbumOpening::Zoom?tilt:phase==AlbumOpening::Zoom?tilt*(1-AlbumOpening::smooth(show.time/2)):0;
+                r.advance(pitch,0,hands,seed%8==7&&phase==AlbumOpening::Cover);
+                if(clock>60)fail(seed,"stuck");
+                if(!show.active())break;
+                for(int hand=0;hand<2;++hand) {
+                    const auto& h=show.hands[hand];
+                    if(show.phase>=AlbumOpening::Lifting&&(h.swell<swell[hand]||h.skin<skin[hand]))fail(seed,"a hand sank back into the photograph");
+                    swell[hand]=h.swell;skin[hand]=h.skin;
+                }
+                if(show.phase<AlbumOpening::Invite)continue; // plain film until here
+                auto pixels=r.picture();Blocks now(pixels,r.width,r.height);
+                recent.push_back(std::move(pixels));if(recent.size()>4)recent.pop_front();
+                // Once the zoom is under way its film moves faster than any hand.
+                if(show.phase<=AlbumOpening::Zoom&&phase<AlbumOpening::Zoom&&!before.value.empty()) {
+                    const float step=now.furthestFrom(before);steps.push_back(step);
+                    // A pop is one step far beyond its neighbours, not fast motion.
+                    if(steps.size()>=5) {
+                        const auto n=steps.size();const float around=(std::max)({steps[n-1],steps[n-2],steps[n-4],steps[n-5]});
+                        if(const float pop=steps[n-3]-around;pop>worst){worst=pop;popBefore=recent[0];popAfter=recent[1];jumped=steps[n-3];worstAt=std::string(r.lobby.openingPhase())+" at "+std::to_string(show.time-2*r.step)+" s";}
+                    }
+                }
+                if(show.phase==AlbumOpening::Arrive&&show.time>1.2f) {
+                    const float screen=now.between(.36f,.38f,.64f,.56f);if(screen<9)fail(seed,"the stage screen is blank ("+std::to_string(screen)+")");
+                }
+                before=std::move(now);
+            }
+            std::printf("player %u: lift %.1f s, lag %.1f s, shake %.0f mm%s: %.0f s in all, biggest pop %.1f of 255 (step %.1f) %s\n",
+                seed,pace,lag,shake*1000,lostFor>0?", loses tracking":"",clock,worst,jumped,worstAt.c_str());
+            std::fflush(stdout);
+            constexpr float Pop=30; // burning cuffs reach the twenties; things that jump start near fifty
+            if(worst>Pop) {
+                std::filesystem::create_directories(output);const auto file="pop-"+std::to_string(seed);
+                r.save(popBefore,output/(file+"-before.ppm"));r.save(popAfter,output/(file+"-after.ppm"));
+            }
+            if(worst>Pop)throw std::runtime_error("the picture popped for player "+std::to_string(seed)+": "+worstAt);
+        }
         failure.clear();return true;
     } catch(const std::exception& error) {failure=error.what();return false;}
 }

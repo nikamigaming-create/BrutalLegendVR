@@ -43,6 +43,8 @@ add_executable(blvr_xr_host
   main.cpp
   eddie_lobby.cpp
   opening_stage.cpp
+  stage_guardian.cpp
+  stage_lens.cpp
   game_bridge.cpp
   haptic_bridge.cpp
   pose_bridge.cpp)

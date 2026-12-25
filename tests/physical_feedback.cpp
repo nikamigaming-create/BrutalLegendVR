@@ -4,8 +4,10 @@
 #include "../src/openxr_host/axe_weight.h"
 #include "../src/openxr_host/sayings_wheel.h"
 #include "../src/openxr_host/album_opening.h"
+#include "../src/openxr_host/guardian_mind.h"
 #include <limits>
 #include <iostream>
+#include <random>
 #include <stdexcept>
 using namespace blvr_xr_host;
 static unsigned checks=0;
@@ -293,11 +295,56 @@ int main() {
             Album stall;stall.start();stall.update(3,away,false);stall.update(std::numeric_limits<float>::quiet_NaN(),away,false);
             check(stall.phase==Album::Lay&&stall.time==0,"a loading hitch skips the film");
         }
+        {
+            using Guardian=GuardianMind;constexpr float dt=1.f/72;
+            const auto fresh=[]{Guardian g;g.length={3,1.3f,2.5f,2.9f,4.2f,2.8f};return g;};
+            const auto settle=[&](Guardian& g,Guardian::Senses s,float seconds){for(float t=0;t<seconds;t+=dt)g.update(dt,s);};
+            // One brisk poke in the chest and away again.
+            const auto poke=[&](Guardian& g){Guardian::Senses s;s.tracked[1]=true;unsigned felt=0;
+                for(int i=0;i<=20;++i){const float t=.55f-.45f*std::sin(3.14159f*static_cast<float>(i)/20);s.hand[1]={g.x*(1-t),1.3f,g.z*(1-t)};g.update(dt,s);felt|=g.cues[1];}
+                return (felt&Guardian::CuePoked)!=0;};
+            const Guardian::Senses alone;
+            auto g=fresh();settle(g,alone,1);check(g.x==Guardian::WingsX,"the Guardian does not wait in the wings");
+            settle(g,alone,5.4f);check(std::fabs(g.x-Guardian::MarkX)<.05f&&std::fabs(g.z-Guardian::MarkZ)<.05f&&g.act==Guardian::Wave,"the Guardian does not arrive and wave");
+            settle(g,alone,4);check(g.act==Guardian::Breathe,"the Guardian never settles");
+            check(poke(g)&&g.act==Guardian::Shrug,"a poke is ignored");settle(g,alone,1);
+            check(poke(g)&&g.act==Guardian::Sulk,"a second poke does not annoy him");settle(g,alone,1);
+            check(poke(g)&&g.act==Guardian::Horns&&g.fury==0,"a third poke is forgiven");settle(g,alone,1.2f);
+            check(g.fury>.8f,"the stage does not answer him");settle(g,alone,8);check(g.fury==0&&g.act==Guardian::Breathe,"the fire never dies down");
+            poke(g);settle(g,alone,8);poke(g);check(g.act==Guardian::Shrug,"he holds a grudge");settle(g,alone,8);
+            // His glasses come away in a closing hand and always go home.
+            Guardian::Senses reach;reach.tracked[0]=true;reach.shades={g.x,1.95f,g.z+.1f};reach.hand[0]=reach.shades;reach.hand[0].x+=.4f;
+            settle(g,reach,.1f);reach.hand[0]=reach.shades;reach.grip[0]=true;g.update(dt,reach);
+            check(g.shades==Guardian::Shades::Held&&(g.cues[0]&Guardian::CueShadesTaken),"his glasses cannot be borrowed");
+            reach.hand[0].x+=.5f;settle(g,reach,2);check(g.shades==Guardian::Shades::Held,"borrowed glasses slip away");
+            auto dropped=g;reach.grip[0]=false;settle(dropped,reach,.6f);check(dropped.shades==Guardian::Shades::Worn,"dropped glasses do not return");
+            reach.grip[0]=true;settle(g,reach,Guardian::Borrow-1);check(g.shades==Guardian::Shades::Worn&&g.act==Guardian::Horns,"stolen glasses are never called home");
+            // Whatever anybody does, he stays himself.
+            std::mt19937 random(7);const auto pick=[&](float a,float b){return std::uniform_real_distribution<float>(a,b)(random);};
+            for(int player=0;player<400;++player) {
+                g=fresh();if(player%3==0)g.attend();
+                Guardian::Senses s;bool sane=true;
+                for(int i=0;i<1500;++i) {
+                    if(i%9==0) {
+                        s.head={pick(-1.5f,1.5f),pick(1,1.9f),pick(-1.2f,1.5f)};s.film=pick(0,1)<.1f;s.shades={g.x,1.95f,g.z+.1f};
+                        for(int hand=0;hand<2;++hand) {
+                            s.tracked[hand]=pick(0,1)<.9f;s.grip[hand]=pick(0,1)<.5f;
+                            s.hand[hand]=pick(0,1)<.3f?s.shades:DirectX::XMFLOAT3{g.x+pick(-.6f,.6f),pick(.3f,2.2f),g.z+pick(-.6f,.6f)};
+                        }
+                    }
+                    g.update(i%311==310?3.f:dt,s);
+                    sane=sane&&std::isfinite(g.x+g.z+g.heading+g.leanX+g.leanZ+g.gazeYaw+g.gazePitch)&&std::fabs(g.leanX)<1&&std::fabs(g.leanZ)<1&&
+                        std::fabs(g.x)<5.5f&&std::fabs(g.z)<4&&g.act<Guardian::Acts&&g.blend()<=1;
+                }
+                check(sane,"rough handling breaks the Guardian");
+                settle(g,alone,14);check(g.shades==Guardian::Shades::Worn&&g.act==Guardian::Breathe&&std::fabs(g.leanX)<.01f,"the Guardian does not recover");
+            }
+        }
         FeedbackPulse pulse;pulse.trigger(.8f,100,100);
         check(pulse.sample(99)==0&&pulse.sample(100)==.8f,"haptic start");
         check(pulse.sample(150)>.2f&&pulse.sample(150)<.8f,"haptic decay");
         check(pulse.sample(200)==0&&pulse.sample(1000)==0,"haptic lease expires");
-        std::cout<<"PASS "<<checks<<" shoulder, swing, haptic and sayings checks\n";
+        std::cout<<"PASS "<<checks<<" shoulder, swing, haptic, sayings and first-room checks\n";
         return 0;
     } catch(const std::exception& e) {std::cerr<<"FAIL: "<<e.what()<<"\n";return 1;}
 }

@@ -34,6 +34,7 @@ public:
     const char* openingPhase() const;
     bool openingHolds() const; // the album film owns the controls
     unsigned openingCue(unsigned hand) const; // AlbumOpening::Cue bits, this update
+    unsigned guardianCue(unsigned hand) const; // GuardianMind cues: he was touched, or answers
     unsigned selectedWeapon() const; // 0 hands, 1 axe, 2 guitar
     unsigned physicalAction() const; // leased native action pulse
     bool fretting() const;
@@ -57,9 +58,12 @@ public:
     static bool guitarCarryTest(const std::filesystem::path& assets,std::string& failure);
     static bool openingTest(const std::filesystem::path& assets,
                             const std::filesystem::path& output, std::string& failure);
+    static bool openingCheck(const std::filesystem::path& assets,const std::filesystem::path& output,
+                             unsigned firstSeed,unsigned trials,unsigned rate,std::string& failure);
 private:
     struct Impl;
     struct GuitarRehearsal;
+    struct OpeningRehearsal;
     std::unique_ptr<Impl> impl_;
 };
 }

@@ -13,6 +13,7 @@
 #include "game_bridge.h"
 #include "eddie_lobby.h"
 #include "album_opening.h"
+#include "guardian_mind.h"
 #include "game_texture_layout.h"
 #include "haptic_bridge.h"
 #include "menu_quad_pose.h"
@@ -2152,6 +2153,11 @@ private:
                 else if(cue&(Album::CuePeel|Album::CueTouch))localHaptics_[hand].trigger(.60f,tick,90);
                 else localHaptics_[hand].trigger(.30f,tick,60);
             }
+            for(unsigned hand=0;hand<2;++hand)if(const unsigned cue=eddieLobby_.guardianCue(hand)) {
+                using Guardian=blvr_xr_host::GuardianMind;
+                if(cue&Guardian::CueHorns)localHaptics_[hand].trigger(1.f,tick,260);
+                else localHaptics_[hand].trigger(cue&Guardian::CuePoked?.65f:.4f,tick,70);
+            }
             if(openingPhase_!=eddieLobby_.openingPhase()) {
                 openingPhase_=eddieLobby_.openingPhase();logger_.write(std::string("Opening: ")+openingPhase_);
             }
@@ -3652,6 +3658,16 @@ int main(int argc, char** argv)
             if (!blvr_xr_host::EddieLobby::openingTest(eddieAssets(),eddieAssets().parent_path()/"eddie-rig-visual",failure))
                 throw std::runtime_error("Opening test: "+failure);
             logger->write("Opening test: played every moment to artifacts/eddie-rig-visual (no OpenXR session)");
+            return 0;
+        }
+
+        if (const uint64_t players=parsePositiveArgument(argc,argv,"--opening-check",0))
+        {
+            std::string failure;
+            const auto first=static_cast<unsigned>(parsePositiveArgument(argc,argv,"--first-player",1));
+            if (!blvr_xr_host::EddieLobby::openingCheck(eddieAssets(),eddieAssets().parent_path()/"eddie-rig-visual",first,static_cast<unsigned>(players),static_cast<unsigned>(parsePositiveArgument(argc,argv,"--steps-per-second",240)),failure))
+                throw std::runtime_error("Opening check: "+failure);
+            logger->write("Opening check: "+std::to_string(players)+" different players reached the stage without a pop or a blank screen");
             return 0;
         }
 
