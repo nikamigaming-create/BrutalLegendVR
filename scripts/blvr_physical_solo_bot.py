@@ -1,15 +1,16 @@
 """Play the native solo using left-hand frets and right-hand physical strokes."""
-import mmap,struct,time
+import struct,time
 import numpy as np
 from PIL import Image
 from blvr_bot import Bot
+from live_mapping import live_mapping
 from blvr_solo_bot import rig,fingertip_reference,native_solo,GUITAR_GRIP,PICKING_GRIP
 import run_blvr_elliott_proof as sim
 from rig_bridge import RIG_SKIN_OFFSET, RIG_WEAPON_OFFSET
 
 
 def capture_ui(bot,label):
-    with mmap.mmap(-1,64+1280*720*4,tagname=r'Local\BLVR_NativeUi_v2',access=mmap.ACCESS_READ) as view:
+    with live_mapping(r'Local\BLVR_NativeUi_v2',64+1280*720*4) as view:
         for _ in range(100):
             header=view[:64];sequence=struct.unpack_from('<I',header,12)[0]
             if sequence&1:continue

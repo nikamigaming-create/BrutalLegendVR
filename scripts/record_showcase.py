@@ -4,11 +4,12 @@ Simulator-only, uses acknowledged OpenXR poses/actions and its final compositor
 tap. No desktop input or window manipulation. CFR repeats retain wall time;
 the CSV records every distinct compositor frame and its actual QPC timestamp.
 """
-import argparse,csv,json,math,mmap,pathlib,struct,subprocess,threading,time
+import argparse,csv,json,math,pathlib,struct,subprocess,threading,time
 import numpy as np
 from blvr_bot import Bot
 from blvr_solo_bot import rig,fingertip_reference,GUITAR_GRIP,PICKING_GRIP
 import run_blvr_elliott_proof as sim
+from live_mapping import live_mapping
 
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 OUT=ROOT/'artifacts'/'showcase-2026-09-27'
@@ -30,7 +31,7 @@ class Recorder:
         raise RuntimeError('No coherent final-eye frame')
     def run(self):
         try:
-            with mmap.mmap(-1,CAPACITY,tagname=r'Local\BLVR_Showcase_FinalEye',access=mmap.ACCESS_READ) as view:
+            with live_mapping(r'Local\BLVR_Showcase_FinalEye',CAPACITY) as view:
                 w,h,fmt,*_=self.read(view)
                 log=(OUT/(self.name+'-encode.log')).open('w')
                 encoder=subprocess.Popen(['ffmpeg','-hide_banner','-loglevel','warning','-y','-f','rawvideo','-pixel_format','rgba' if fmt in (28,29) else 'bgra','-video_size',f'{w}x{h}','-framerate','30','-i','pipe:0','-an','-c:v','libx264','-preset','veryfast','-crf','17','-pix_fmt','yuv420p',str(OUT/(self.name+'.mp4'))],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=log,creationflags=subprocess.CREATE_NO_WINDOW)
@@ -70,7 +71,7 @@ def room(bot):
     no_sweep();head(pitch=-.22)
     pose(bot,0,[-.28,-.45,-.38]);pose(bot,1,[.28,-.45,-.38]);bot.release()
     # Start with empty hands even when repeating a take.
-    with mmap.mmap(-1,384,tagname=r'Local\BLVR_XR_PoseBridge_v1',access=mmap.ACCESS_READ) as p:
+    with live_mapping(r'Local\BLVR_XR_PoseBridge_v1',384) as p:
         selected=struct.unpack_from('<I',p,376)[0]
     if selected in (1,2):bot.press('x' if selected==1 else 'y')
     record=Recorder('01-room',bot.receipt['game_pid'])

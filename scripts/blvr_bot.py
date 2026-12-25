@@ -11,13 +11,13 @@ import hashlib
 import heapq
 import json
 import math
-import mmap
 from pathlib import Path
 import re
 import struct
 import time
 
 from PIL import Image
+from live_mapping import NotPublished, live_mapping
 import run_blvr_elliott_proof as sim
 from rig_bridge import read_current_rig
 
@@ -82,7 +82,7 @@ class NativeWorld:
     def frame(self):
         """A coherent, current image from this game, not a stale camera object."""
         self.live()
-        with mmap.mmap(-1,256,tagname=r'Local\BLVR_XR_FrameBridge_v6',access=mmap.ACCESS_READ) as view:
+        with live_mapping(r'Local\BLVR_XR_FrameBridge_v6',256) as view:
             for _ in range(20):
                 data=view[:]
                 sequence=struct.unpack_from('<I',data,16)[0]
@@ -99,11 +99,13 @@ class NativeWorld:
 
     def prompt(self):
         """Current native tutorial, after the same remap shown in the headset."""
-        with mmap.mmap(-1,1760,tagname=r'Local\BLVR_ControlPrompts_v1',access=mmap.ACCESS_READ) as view:
-            for _ in range(3):
-                data=view[:];sequence=struct.unpack_from('<I',data)[0]
-                if sequence and not sequence&1 and struct.unpack_from('<I',view)[0]==sequence:break
-            else:return None
+        try:
+            with live_mapping(r'Local\BLVR_ControlPrompts_v1',1760) as view:
+                for _ in range(3):
+                    data=view[:];sequence=struct.unpack_from('<I',data)[0]
+                    if sequence and not sequence&1 and struct.unpack_from('<I',view)[0]==sequence:break
+                else:return None
+        except NotPublished:return None
         seq,magic,pid,active,epoch,tick=struct.unpack_from('<4I2Q',data)
         if magic!=0x50524c42 or pid!=self.receipt['game_pid'] or not active or not 0<=self.k.GetTickCount64()-tick<1000:return None
         return dict(title=data[32:224].split(b'\0')[0].decode('utf-8','replace'),

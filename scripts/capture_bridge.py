@@ -1,20 +1,19 @@
 """Inspect BLVR's source mailbox. This is NOT a final compositor capture."""
 import argparse
 import json
-import mmap
 import pathlib
 import struct
 import time
 
 from PIL import Image
 
+from live_mapping import live_mapping
+
 
 def capture(output):
     eye_bytes = 2048 * 2048 * 4
-    with mmap.mmap(-1, 256, tagname=r"Local\BLVR_XR_FrameBridge_v6",
-                   access=mmap.ACCESS_READ) as descriptor, mmap.mmap(
-            -1, 80 + 6 * eye_bytes, tagname=r"Local\BLVR_XR_CpuFrame_v3",
-            access=mmap.ACCESS_READ) as pixels:
+    with live_mapping(r"Local\BLVR_XR_FrameBridge_v6", 256) as descriptor, \
+            live_mapping(r"Local\BLVR_XR_CpuFrame_v3", 80 + 6 * eye_bytes) as pixels:
         for _ in range(100):
             frame = descriptor[:]
             sequence = struct.unpack_from("<I", frame, 16)[0]

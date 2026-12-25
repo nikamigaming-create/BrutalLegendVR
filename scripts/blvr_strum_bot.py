@@ -4,18 +4,18 @@ The left controller holds the neck. Only the right controller makes the stroke.
 Observe the actual host pulse and native input; never write either publication.
 """
 import json
-import mmap
 import re
 import struct
 import time
 import numpy as np
 from blvr_bot import Bot
+from live_mapping import live_mapping
 from blvr_solo_bot import rig,fingertip_reference,GUITAR_GRIP,PICKING_GRIP
 import run_blvr_elliott_proof as sim
 
 
 def pose():
-    with mmap.mmap(-1,384,tagname=r'Local\BLVR_XR_PoseBridge_v1',access=mmap.ACCESS_READ) as view:
+    with live_mapping(r'Local\BLVR_XR_PoseBridge_v1',384) as view:
         for _ in range(30):
             data=view[:];sequence=struct.unpack_from('<I',data,16)[0]
             if not sequence&1 and struct.unpack_from('<I',view,16)[0]==sequence:return data
