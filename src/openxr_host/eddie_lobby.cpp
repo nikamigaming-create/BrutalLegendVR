@@ -255,6 +255,7 @@ struct EddieLobby::Impl {
     std::vector<Bone> bones; std::vector<Mesh> meshes;
     std::array<XMFLOAT4X4,MaxBones> skin{}, posed{};
     XMFLOAT4X4 root{}, panel{}, nav{};
+    bool menuUp=false; // the game has a picture on the stage screen
     XMFLOAT4X4 weapons[2]{};
     float guitarHeadstockY = -1000.f;
     XMFLOAT3 navigation{}, origin{};
@@ -947,7 +948,7 @@ struct EddieLobby::Impl {
         const XMMATRIX heading=XMMatrixRotationY(uprightHeading(headWorld));
         const XMVECTOR forward=-heading.r[2],rightward=heading.r[0];
         const float magnitude=std::hypot(moveX,moveY);
-        if(opening&&!pause&&magnitude>.2f) {
+        if(opening&&!pause&&magnitude>.2f&&!(menuUp&&facingScreen(headWorld))) {
             const float speed=1.35f*std::clamp((magnitude-.2f)/.8f,0.f,1.f)*dt;
             const XMVECTOR displacement=(forward*moveY+rightward*moveX)*(speed/magnitude);
             navigation.x+=XMVectorGetX(displacement); navigation.z+=XMVectorGetZ(displacement);
@@ -1120,8 +1121,16 @@ struct EddieLobby::Impl {
         context->IASetIndexBuffer(ib,DXGI_FORMAT_R32_UINT,0); context->PSSetShaderResources(0,1,&srv);
         context->DrawIndexed(count,0,0);
     }
+    // The same stick turns the game's pages and walks the room: it does the
+    // first while the player looks at the screen and the second elsewhere.
+    bool facingScreen(XMMATRIX headWorld) const {
+        const XMMATRIX seen=headWorld*XMMatrixInverse(nullptr,XMLoadFloat4x4(&panel));
+        XMFLOAT3 from,to;XMStoreFloat3(&from,seen.r[3]);XMStoreFloat3(&to,XMVectorNegate(seen.r[2]));
+        return to.z<-.1f&&std::fabs(from.x-to.x*from.z/to.z)<2.4f;
+    }
     void render(ID3D11RenderTargetView* target,unsigned w,unsigned h,const XrView& view,ID3D11ShaderResourceView* menu) {
         if(!loaded||!latched) return;
+        menuUp=menu!=nullptr;
         if(width!=w||height!=h) {
             depthView.Reset();depth.Reset();width=w;height=h;
             D3D11_TEXTURE2D_DESC desc{};desc.Width=w;desc.Height=h;desc.MipLevels=desc.ArraySize=1;
@@ -2606,6 +2615,12 @@ bool EddieLobby::openingCheck(const std::filesystem::path& assets,const std::fil
         gives(0,2,"the stage screen is blank",lit);
         gives(255,.3f,"the game's picture is hidden",white);
         gives(0,2,"the stage screen is blank",lit);
+        // One stick turns the pages and walks the room, never both at once.
+        const auto walked=[&](float yaw){const auto was=r.rig().navigation;for(int i=0;i<30;++i)r.advance(0,yaw,rest);const auto& now=r.rig().navigation;return std::hypot(now.x-was.x,now.z-was.z);};
+        r.frame.controllers[0].thumbstickX=-1;
+        if(walked(0)>0)throw std::runtime_error("choosing a menu page walks the player away");
+        if(walked(1.2f)<.3f)throw std::runtime_error("the player cannot walk the room");
+        r.frame.controllers[0].thumbstickX=0;
         failure.clear();return true;
     } catch(const std::exception& error) {failure=error.what();return false;}
 }
