@@ -40,7 +40,10 @@ over your own crowd.
 These are in the source now, and not yet in the Preview 6 download:
 
 - **A new opening.** The hands from the opening film lift off the table and
-  become yours, and you step into a room built from the game's world.
+  become yours. Open the album and it pulls you onto a stage under a burning
+  sky, with fire pots, stage lights and smoke.
+- **The Guardian of Metal drops by.** He watches you, waves, and has opinions
+  about being poked. You can steal his sunglasses. He will want them back.
 - **Movies you sit in.** Story scenes play on the big screen in that room.
   Pause one and look around.
 - **Weapons on your back.** Axe over the right shoulder, guitar over the left.

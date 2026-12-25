@@ -291,6 +291,24 @@ int main() {
             Pair one=palms(0,0,.25f,.25f);one[0].tracked=false;
             check(until(lost,Album::Cover,one,20)<14,"a sleeping controller strands the opening");
             check(until(lost,Album::Opening,away,20)<13,"an untouched album waits for ever");
+            // However anybody moves, everybody gets to the stage.
+            std::mt19937 random(11);const auto pick=[&](float a,float b){return std::uniform_real_distribution<float>(a,b)(random);};
+            for(int player=0;player<4000;++player) {
+                const float lift[2]{pick(0,.4f),pick(0,.4f)},pace=pick(.2f,5),late=pick(0,2),reach=pick(0,.6f),desk=pick(-.2f,.6f);
+                const int asleep=player%5==0?player%2:-1;
+                Album someone;someone.start();float clock=0,up=0;bool forward=true;
+                while(someone.phase!=Album::Arrive&&clock<75) {
+                    if(someone.phase==Album::Lifting)up+=dt;
+                    Pair p=palms(0,0,0,0);
+                    for(int side=0;side<2;++side) {
+                        p[side].x+=reach*.7f;p[side].z+=reach*.7f;p[side].height=desk+lift[side]*Album::smooth((up-(side?late:0))/pace)+pick(-.004f,.004f);
+                        p[side].tracked=!(someone.phase==Album::Lifting&&side==asleep)&&pick(0,1)<.98f;
+                    }
+                    const auto was=someone.hands;someone.update(dt,p,false);clock+=dt;
+                    for(int side=0;side<2;++side)forward=forward&&(!was[side].bound||(someone.hands[side].swell>=was[side].swell&&someone.hands[side].follow>=was[side].follow&&someone.hands[side].skin>=was[side].skin));
+                }
+                check(clock<75,"a player never reaches the stage");check(forward,"a hand sinks back into the photograph");
+            }
             // A stall or a bad clock cannot jump the story.
             Album stall;stall.start();stall.update(3,away,false);stall.update(std::numeric_limits<float>::quiet_NaN(),away,false);
             check(stall.phase==Album::Lay&&stall.time==0,"a loading hitch skips the film");

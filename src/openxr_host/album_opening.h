@@ -85,9 +85,10 @@ struct AlbumOpening {
                     hand.follow=(std::max)(hand.follow,(std::min)(smooth((lift-.015f)/.12f),hand.follow+dt*3));
                     if(!hand.lifted&&lift>.03f){hand.lifted=true;cues[side]|=CuePeel;}
                 }
-                // One hand free and the other lost or idle: bring it along.
-                const float other=hands[1-side].skin;
-                if(other>=1&&time>6) {hand.swell=(std::min)(1.f,hand.swell+dt*1.4f);hand.follow=(std::min)(1.f,hand.follow+dt*1.2f);}
+                // A small lift, a sleeping controller or a rest on the table
+                // must not strand anybody: in time the hand comes along.
+                const float patience=hand.lifted?3.f:hands[1-side].skin>=1?6.f:15.f;
+                if(time>patience) {hand.swell=(std::min)(1.f,hand.swell+dt*1.4f);hand.follow=(std::min)(1.f,hand.follow+dt*1.2f);}
                 if(hand.follow>=1&&hand.swell>=1) {
                     const float before=hand.skin;
                     hand.skin=(std::min)(1.f,hand.skin+dt/1.9f);

@@ -2320,7 +2320,7 @@ struct EddieLobby::OpeningRehearsal {
     EddieLobby lobby;blvr_xr_bridge::PoseBridge frame{};
     unsigned width,height;
     ComPtr<ID3D11Texture2D> target,staging;ComPtr<ID3D11RenderTargetView> rtv;
-    ID3D11ShaderResourceView* menu=nullptr; // what the game shows on the stage screen
+    ComPtr<ID3D11ShaderResourceView> menu; // what the game shows on the stage screen
     // How far each hand is from its filmed twin, and the roll of the wrists.
     // Or, inRoom, simply a point in the room.
     struct Reach {XMFLOAT3 at;float lean=0;bool tracked=true,grip=false,inRoom=false;};
@@ -2367,7 +2367,13 @@ struct EddieLobby::OpeningRehearsal {
     }
     void draw() {
         XrView view{XR_TYPE_VIEW};view.fov={-.82f,.82f,.74f,-.74f};std::memcpy(&view.pose.orientation,frame.hmdPose.orientation,16);std::memcpy(&view.pose.position,frame.hmdPose.position,12);
-        lobby.render(rtv.Get(),width,height,view,menu);
+        lobby.render(rtv.Get(),width,height,view,menu.Get());
+    }
+    void gameShows(uint8_t grey) { // one plain picture
+        const uint32_t pixel=0xff000000u|grey*0x010101u;const D3D11_SUBRESOURCE_DATA data{&pixel,4,0};
+        D3D11_TEXTURE2D_DESC desc{};desc.Width=desc.Height=desc.MipLevels=desc.ArraySize=1;desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;desc.SampleDesc.Count=1;desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        ComPtr<ID3D11Texture2D> texture;check(device->CreateTexture2D(&desc,&data,&texture),"Opening test menu");
+        check(device->CreateShaderResourceView(texture.Get(),nullptr,&menu),"Opening test menu view");
     }
     void save(const std::vector<uint8_t>& pixels,const std::filesystem::path& file) const {
         std::ofstream image(file,std::ios::binary);image<<"P6\n"<<width<<' '<<height<<"\n255\n";
@@ -2574,6 +2580,20 @@ bool EddieLobby::openingCheck(const std::filesystem::path& assets,const std::fil
             }
             if(worst>Pop)throw std::runtime_error("the picture popped for player "+std::to_string(seed)+": "+worstAt);
         }
+        // In the room the game's own picture always wins, and a black one never stays up.
+        const OpeningRehearsal::Reach rest[2]{{{.05f,.30f,.16f}},{{.05f,.30f,.16f}}};r.step=1.f/60;
+        const auto gives=[&](uint8_t grey,float settle,const char* wrong,auto&& right) {
+            r.gameShows(grey);
+            for(float t=0;t<settle+3;t+=r.step) {
+                r.advance(0,0,rest);const Blocks now(r.picture(),r.width,r.height);
+                if(t>settle&&!right(now.between(.36f,.38f,.64f,.56f)))throw std::runtime_error(std::string(wrong)+" "+std::to_string(t)+" s after the game changed its picture");
+            }
+        };
+        const auto lit=[](float screen){return screen>9;};
+        const auto white=[](float screen){return screen>140;};
+        gives(0,2,"the stage screen is blank",lit);
+        gives(255,.3f,"the game's picture is hidden",white);
+        gives(0,2,"the stage screen is blank",lit);
         failure.clear();return true;
     } catch(const std::exception& error) {failure=error.what();return false;}
 }

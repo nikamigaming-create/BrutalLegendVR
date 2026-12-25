@@ -55,6 +55,22 @@ The sayings need `vgmstream-cli` and the English game:
 python scripts/import_eddie_sayings.py "D:/SteamLibrary/steamapps/common/BrutalLegend" --decoder "path/to/vgmstream-cli.exe"
 ```
 
+Run it after `Setup VR.cmd`, which prepares Eddie's model.
+
+Two checks play the opening without a headset or the game:
+
+```powershell
+.\tools\blvr_xr_host.exe --opening-test
+```
+
+```powershell
+.\tools\blvr_xr_host.exe --opening-check 6 --steps-per-second 240
+```
+
+The first writes a still of every moment to `artifacts/eddie-rig-visual`. The
+second plays the opening as six different people and fails on a jump in the
+picture, a hand that slips back, a player who gets stuck or a blank screen.
+
 Set `BLVR_MOVIE_ROOM=0` to watch story movies the original way.
 
 ## Input behaviour

@@ -60,21 +60,31 @@ def run(ffmpeg, *args):
     subprocess.run([ffmpeg, '-v', 'error', '-y', '-threads', '2', *map(str, args)], check=True, timeout=120)
 
 
+def original(film):
+    """The film as shipped, where a front-end mod has put its own in front."""
+    kept = film.with_name(film.name+'.orig')
+    return kept if kept.is_file() else film
+
+
+def soundtrack(ffmpeg, film, output, *window):
+    """A film's sound on its own, if it has any."""
+    if subprocess.run([ffmpeg, '-v', 'error', '-y', *map(str, window), '-i', str(film), '-vn', '-ac', '2',
+                       '-ar', '48000', str(output)], capture_output=True, timeout=60).returncode:
+        output.unlink(missing_ok=True)
+
+
 def films(installation, output, ffmpeg, held_at):
     movies = installation/MOVIES
     for name, (source, start, length) in FILMS.items():
         if name == 'idle':  # stops on the exact frame the hands are lifted from
             length = held_at-start
-        path = movies/source
-        if (movies/(source+'.orig')).is_file():  # a front-end mod may have replaced it
-            path = movies/(source+'.orig')
+        path = original(movies/source)
         window = (['-ss', start] if start else [])+(['-t', length] if length else [])
         run(ffmpeg, *window, '-i', path, '-an', '-c:v', 'libx264', '-preset', 'fast', '-crf', '14',
             '-pix_fmt', 'yuv420p', output/(name+'.mp4'))
-        audio = subprocess.run([ffmpeg, '-v', 'error', '-y', *map(str, window), '-i', str(path), '-vn', '-ac', '2',
-                                '-ar', '48000', str(output/(name+'.wav'))], capture_output=True, timeout=60)
-        if audio.returncode:
-            (output/(name+'.wav')).unlink(missing_ok=True)
+        soundtrack(ffmpeg, path, output/(name+'.wav'), *window)
+    # The sleeve opens in 3D, to the sound of its own film.
+    soundtrack(ffmpeg, original(movies/SLEEVE[0][0]), output/'open.wav')
     run(ffmpeg, '-i', installation/REEL, '-an', '-vf', 'scale=512:512:flags=lanczos', '-c:v', 'libx264', '-preset', 'fast',
         '-crf', '19', '-pix_fmt', 'yuv420p', output/'reel.mp4')
 
