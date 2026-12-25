@@ -1,5 +1,6 @@
 #include "player_view_rig.h"
 #include "tracked_basis.h"
+#include "render_snapshot.h"
 #include "shadow_transform.h"
 #include "head_neck_ik.h"
 #include "../bridge/eddie_dimensions.h"
@@ -58,9 +59,6 @@ SRWLOCK effectPoseLock=SRWLOCK_INIT;
 struct EffectPose {TrackedWeaponAttachment weapon{};uintptr_t actor=0;uint64_t source=0,tick=0;};
 EffectPose effectPose;
 
-template<class T> T Read(const void* object, unsigned offset) {
-    return *reinterpret_cast<const T*>(static_cast<const uint8_t*>(object) + offset);
-}
 bool Bind(const uint8_t* resource) {
     if (binding.resource == resource) return true;
     binding = {};
@@ -149,22 +147,6 @@ void CloseFirstPersonNeck(float* skin,unsigned count) {
         for(int k=0;k<3;++k)skin[i*12+k*4+3]=collar[k];
     }
 }
-uint8_t* FindSnapshot(uint8_t* scene,const void* renderOwner,uintptr_t base) {
-    // The native opaque, visible and secondary lists contain the same
-    // DynamicMeshSnapshot. Ownership is the CoRenderMesh pointer at +e0.
-    constexpr unsigned lists[]={0x10f4u,0x1100u,0x1148u,0x1154u};
-    for (unsigned offset : lists) {
-        const unsigned count=Read<unsigned>(scene,offset)>>6;
-        auto* const* entries=Read<uint8_t**>(scene,offset+8);
-        if (count>10000 || !entries) continue;
-        for (unsigned i=0;i<count;++i) {
-            auto* candidate=entries[i];
-            if (candidate && Read<uintptr_t>(candidate,0)==base+0xab18b4 &&
-                Read<void*>(candidate,0xe0)==renderOwner) return candidate;
-        }
-    }
-    return nullptr;
-}
 using namespace DirectX;
 XMMATRIX Load(const float* m) {return XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(m));}
 void Store(float* m,FXMMATRIX value) {XMStoreFloat4x4(reinterpret_cast<XMFLOAT4X4*>(m),value);}
@@ -248,6 +230,25 @@ void SolveLiveArm(float model[MaxBones][16],int hand,FXMMATRIX requested) {
             Store(model[forearm],Load(model[forearm])*rotation);
         }
     }
+}
+// The point a closed fist wraps around: between wrist and knuckles, on the palm side.
+XMVECTOR Palm(int hand,FXMVECTOR wrist,FXMVECTOR middle,FXMVECTOR index,GXMVECTOR pinky) {
+    const XMVECTOR back=XMVector3Cross(middle-wrist,index-pinky)*(hand==0?-1.f:1.f);
+    return XMVectorLerp(wrist,middle,.75f)-XMVector3Normalize(back)*.035f;
+}
+bool HasPalm(int hand) {return binding.wrist[hand]>=0&&binding.middle[hand]>=0&&binding.index[hand]>=0&&binding.pinky[hand]>=0;}
+// Carry a hand to the thing it is holding and bend that arm to suit.
+void CloseHandOn(const ShifterGrip& grip,const float world[16],float skins[MaxBones][16]) {
+    if(!HasPalm(grip.hand))return;
+    float model[MaxBones][16]{};
+    for(unsigned i=0;i<editedCount;++i)Store(model[i],Load(binding.reference[i])*Load(skins[i]));
+    const auto joint=[&](int bone){return Load(model[bone]).r[3];};
+    const int h=grip.hand,wrist=binding.wrist[h];
+    const XMVECTOR knob=XMVector3TransformCoord(XMVectorSet(grip.knob[0],grip.knob[1],grip.knob[2],1),XMMatrixInverse(nullptr,Load(world)));
+    const XMVECTOR gap=knob-Palm(h,joint(wrist),joint(binding.middle[h]),joint(binding.index[h]),joint(binding.pinky[h]));
+    SolveLiveArm(model,h,Load(model[wrist])*XMMatrixTranslationFromVector(gap));
+    for(unsigned i=0;i<editedCount;++i)if(binding.arm[i]&&binding.leftArm[i]==(h==0))
+        Store(skins[i],XMMatrixInverse(nullptr,Load(binding.reference[i]))*Load(model[i]));
 }
 bool ArticulateNeck(const float headToBody[16],float skins[MaxBones][16]) {
     const int collar=binding.parent[binding.neck];
@@ -629,7 +630,15 @@ bool PlayerViewRig_ReadTracked(uint64_t frame,int64_t displayTime,uint64_t epoch
         (candidate.presentationFlags&~blvr_xr_bridge::RigChestGuitar)||candidate.guitarFret>24)return false;
     out=candidate;return true;
 }
-bool PlayerViewRig_ApplyTracked(const blvr_xr_bridge::RigFrame& rig,const float headWorld[16],bool nativeDrivingPose,bool wheelGrip) {
+bool PlayerViewRig_TrackedPalm(const blvr_xr_bridge::RigFrame& rig,const float headWorld[16],int hand,float palm[3]) {
+    if(!editedSkin||rig.boneCount!=binding.count||rig.skeletonSignature!=binding.signature||
+       !(rig.trackedHandMask&(1u<<hand))||!HasPalm(hand))return false;
+    const auto joint=[&](int bone){return (Load(binding.reference[bone])*Load(rig.skinToHead[bone])*Load(headWorld)).r[3];};
+    XMStoreFloat3(reinterpret_cast<XMFLOAT3*>(palm),
+        Palm(hand,joint(binding.wrist[hand]),joint(binding.middle[hand]),joint(binding.index[hand]),joint(binding.pinky[hand])));
+    return std::isfinite(palm[0])&&std::isfinite(palm[1])&&std::isfinite(palm[2]);
+}
+bool PlayerViewRig_ApplyTracked(const blvr_xr_bridge::RigFrame& rig,const float headWorld[16],bool nativeDrivingPose,bool wheelGrip,ShifterGrip shifter) {
     solvedNeckValid=false;
     if(!editedSkin||!editedSnapshot||rig.boneCount>blvr_xr_bridge::RigBones||rig.boneCount!=binding.count||rig.skeletonSignature!=binding.signature||rig.selectedWeapon>2||
        rig.version!=blvr_xr_bridge::RigVersion||rig.structBytes!=sizeof(rig)||rig.trackedHandMask>3||rig.supportHeld>1||
@@ -658,11 +667,12 @@ bool PlayerViewRig_ApplyTracked(const blvr_xr_bridge::RigFrame& rig,const float 
         for(int i=0;i<2;++i)MultiplyCameraMatrices(rig.weaponToHead[i],headWorld,transformedWeapons[i]);
         if(!nativeDrivingPose&&!RetargetLive(rig,headToBody,world,transformedSkin,transformedWeapons))return false;
         if(nativeDrivingPose)for(unsigned i=0;i<editedCount;++i) {
-            if(binding.arm[i]&&(!wheelGrip||binding.leftArm[i])&&
+            if(binding.arm[i]&&(!wheelGrip||shifter.hand==1||binding.leftArm[i])&&
                 (rig.trackedHandMask&(binding.leftArm[i]?1u:2u)))continue;
             transformedSkin[i][15]=1;
             for(int r=0;r<3;++r)for(int c=0;c<4;++c)transformedSkin[i][c*4+r]=savedSkin[i][r*4+c];
         }
+        if(nativeDrivingPose&&shifter.hand>=0)CloseHandOn(shifter,world,transformedSkin);
         if(!ArticulateNeck(headToBody,transformedSkin))return false;
         for(unsigned i=0;i<editedCount;++i) {
             for(int r=0;r<3;++r)for(int c=0;c<4;++c)editedSkin[i*12+r*4+c]=transformedSkin[i][c*4+r];

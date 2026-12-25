@@ -20,7 +20,7 @@ static_assert(NativeActionCount==51);
 struct TouchControls {
     float lx=0,ly=0,rx=0,ry=0,lt=0,rt=0,lg=0,rg=0;
     bool a=false,b=false,x=false,y=false,leftClick=false,rightClick=false,menu=false;
-    bool rigMetadata=false,soloNotes=false,soloRadial=false,buildRadial=false,driving=false,hostRadial=false,hostAccept=false,hostConfirm=false;
+    bool rigMetadata=false,soloNotes=false,soloRadial=false,buildRadial=false,driving=false,shifterNitro=false,hostRadial=false,hostAccept=false,hostConfirm=false;
     unsigned weapon=0,physical=0,soloStrumNote=0;
     bool guitarFretting=false,hostSayings=false,shoulderReach=false;
 };

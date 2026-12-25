@@ -74,7 +74,7 @@ brakes/reverses.
 | Recruit / stage upgrade / research / cancel | While holding command + A in the build wheel: right stick selects, right trigger recruits/upgrades the stage, left trigger requests unit research when available, X cancels a queued unit |
 | Target / vehicle brake and reverse | Left trigger |
 | Earthshaker combo | Squeeze both grips together; release and squeeze again to repeat. Suppressed while the guitar neck is held |
-| Sprint / vehicle nitro | Left stick click |
+| Sprint / vehicle nitro | Left stick click. In the Deuce you can also grab the shifter knob with either grip and haul it back; it throws itself when you use the button |
 | Support a weapon with two hands | Squeeze the other grip near the axe haft; left grip attaches to the guitar neck |
 | Open solo selection | Right stick click; wheel appears on the guitar headstock |
 | Choose a solo | Touch its wedge with the right index finger, or right stick plus A/right trigger |

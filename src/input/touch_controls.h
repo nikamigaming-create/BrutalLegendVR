@@ -77,7 +77,7 @@ inline NativeControls MapTouch(const TouchControls& in,const ControlBindings& bi
         const auto action=static_cast<NativeAction>(SoloNote1+n);
         press(action,(!fretting&&!strum&&normal&&down(action))||(strum&&note==n+1));
     }
-    press(Boost,(normal&&down(Boost))||(out.command&&TouchValue(in,bindings.commandBoost)>.5f));
+    press(Boost,(normal&&down(Boost))||(in.driving&&in.shifterNitro)||(out.command&&TouchValue(in,bindings.commandBoost)>.5f));
     const auto analog=[](float value){return static_cast<uint8_t>(std::clamp(value,0.f,1.f)*255.f);};
     const auto vehicleAnalog=[&](NativeAction action) {
         return normal&&ActionInScope(action,out.command,bindings)?analog(TouchValue(in,bindings.actions[action].input)):uint8_t(0);

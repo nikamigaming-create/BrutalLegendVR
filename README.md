@@ -50,6 +50,8 @@ These are in the source now, and not yet in the Preview 6 download:
   Reach back, squeeze, pull.
 - **An axe with weight.** Lazy wrist flicks do nothing. Swing from the arm and
   it bites, holds for a moment, and comes back the other way.
+- **A shifter worth slamming.** Grab the Deuce's shifter, haul it back, and the
+  nitro lights.
 - **Eddie's mouth.** Pick one of his lines from a wheel and let it fly.
 
 ## Get in

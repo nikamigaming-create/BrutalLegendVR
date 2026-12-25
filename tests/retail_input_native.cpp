@@ -7,7 +7,8 @@
 #include <filesystem>
 #include <fstream>
 static unsigned expectedSoloNote=0;
-namespace BLVR { unsigned CameraHook_GetSoloNextNote() {return expectedSoloNote;} }
+static BLVR::ShifterInput shifter;
+namespace BLVR { unsigned CameraHook_GetSoloNextNote() {return expectedSoloNote;} ShifterInput CarShifter_Input() {return shifter;} }
 static std::array<unsigned,256> uiKeyCounts{};
 static bool __fastcall UiTestEvent(void*,void*,const uint32_t* event) {
     if(event[0]==5&&event[2]<uiKeyCounts.size())++uiKeyCounts[event[2]];
@@ -243,7 +244,13 @@ int wmain(int argc, wchar_t** argv) {
     sample.controllers[1].activeFlags|=WheelSteeringMetadata;
     const float physicalWheel=.73f;std::memcpy(&sample.controllers[0].reserved[0],&physicalWheel,4);
     step();Check(std::fabs(raw.axes[2][0]-.73f)<.0001f&&raw.axes[0][0]==0,"physical right wheel steers gameplay without menu movement");
-    sample.controllers[0].thumbstickX=-.8f;
+    shifter={true,true};step();
+    Check(raw.buttons[Boost]&&raw.axes[2][0]==0,"a pulled shifter fires the nitro and does not steer");
+    sample.controllers[0].thumbstickX=-.8f;step();
+    Check(raw.buttons[Boost]&&raw.axes[2][0]==-.8f,"the stick still steers with a hand on the shifter");
+    sample.controllers[1].activeFlags&=~DrivingMetadata;step();
+    Check(!raw.buttons[Boost],"the shifter cannot make Eddie sprint on foot");
+    sample.controllers[1].activeFlags|=DrivingMetadata;shifter={};
     step();Check(raw.axes[2][0]==-.8f,"left stick overrides physical wheel");
     sample.controllers[0].thumbstickX=0;sample.controllers[1].activeFlags&=~WheelSteeringMetadata;
     sample.controllers[0].buttons=ThumbstickPressed;

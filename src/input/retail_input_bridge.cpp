@@ -1,5 +1,6 @@
 #include "retail_input_bridge.h"
 #include "../camera/camera_hook.h"
+#include "../camera/car_shifter.h"
 #include "touch_controls.h"
 #include "pose_controls.h"
 #include "ui_navigation_dedup.h"
@@ -272,6 +273,8 @@ uintptr_t __cdecl HookBuild(void* state, const void* record, int mask, int conte
         touch.soloRadial=(right.activeFlags&SoloRadialMetadata)!=0;
         touch.buildRadial=(right.activeFlags&BuildRadialMetadata)!=0;
         touch.driving=(right.activeFlags&DrivingMetadata)!=0;
+        const ShifterInput shifter=CarShifter_Input();
+        touch.shifterNitro=shifter.nitro;
         touch.guitarFretting=leftActive&&(right.activeFlags&GuitarFretMetadata)!=0;
         touch.hostRadial=rightActive&&(right.activeFlags&HostRadialMetadata)!=0;
         touch.hostAccept=rightActive&&(right.activeFlags&HostAcceptMetadata)!=0;
@@ -307,7 +310,8 @@ uintptr_t __cdecl HookBuild(void* state, const void* record, int mask, int conte
         if(rightActive&&(right.activeFlags&HostRadialAxesMetadata))UnpackRadialAxes(left.reserved[1],radialX,radialY);
         if(recenterChord||touch.hostSayings)moveX=moveY=lookX=lookY=radialX=radialY=0;
         const bool pause=controls.buttons[UiStart]||controls.buttons[Journal]||touch.hostSayings;
-        if(rightActive && touch.driving && !controls.command && !pause && moveX==0 &&
+        // A hand on the shifter is not turning the wheel.
+        if(rightActive && touch.driving && !shifter.rightHandBusy && !controls.command && !pause && moveX==0 &&
            (right.activeFlags&WheelSteeringMetadata)) {
             float wheel=0;std::memcpy(&wheel,&left.reserved[0],sizeof(wheel));
             if(std::isfinite(wheel))moveX=std::clamp(wheel,-1.f,1.f);
